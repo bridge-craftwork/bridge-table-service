@@ -217,21 +217,38 @@ pub fn clean_stroke(v: &Value) -> Result<Value, &'static str> {
 /// The furthest the presenter can zoom in.
 pub const MAX_ZOOM: f64 = 8.0;
 
-/// Check a zoom: `z` within 1..=MAX_ZOOM, the centre kept where the zoomed
-/// page still covers the view. None means the whole page (z ≈ 1).
+/// Check a zoom. The view is the region of the page the presenter can see:
+/// `w` × `h` (fractions of the page's width and height, so a landscape iPad at
+/// its fit width is `w` 1 and `h` about 0.5) centred on `cx`, `cy`. A sender
+/// that only knows a zoom sends `z`, meaning a page-shaped region `1/z` across.
+/// The region is kept on the page, at most MAX_ZOOM in. None means the whole
+/// page. `z` is always filled in (as `1/w`) for viewers that only read it.
 pub fn clean_view(v: &Value) -> Result<Option<Value>, &'static str> {
-    let z = v["z"].as_f64().filter(|z| z.is_finite()).ok_or("view.z")?;
-    let z = z.clamp(1.0, MAX_ZOOM);
-    if z < 1.001 {
+    let num = |key: &'static str| v[key].as_f64().filter(|x| x.is_finite());
+    let r = |x: f64| (x * 10000.0).round() / 10000.0;
+    let side = |x: f64| x.clamp(1.0 / MAX_ZOOM, 1.0);
+    let (w, h) = match (num("w"), num("h")) {
+        (Some(w), Some(h)) => (side(w), side(h)),
+        (None, None) => {
+            let z = num("z").ok_or("view.z")?.clamp(1.0, MAX_ZOOM);
+            (1.0 / z, 1.0 / z)
+        }
+        _ => return Err("view.w"),
+    };
+    if w > 0.999 && h > 0.999 {
         return Ok(None);
     }
-    let half = 0.5 / z;
-    let r = |x: f64| (x * 10000.0).round() / 10000.0;
-    let c = |key: &'static str| -> Result<f64, &'static str> {
-        let x = v[key].as_f64().filter(|x| x.is_finite()).ok_or(key)?;
-        Ok(r(x.clamp(half, 1.0 - half)))
+    let c = |key: &'static str, span: f64| -> Result<f64, &'static str> {
+        let x = num(key).ok_or(key)?;
+        Ok(r(x.clamp(span / 2.0, 1.0 - span / 2.0)))
     };
-    Ok(Some(json!({ "z": r(z), "cx": c("cx")?, "cy": c("cy")? })))
+    Ok(Some(json!({
+        "z": r(1.0 / w),
+        "cx": c("cx", w)?,
+        "cy": c("cy", h)?,
+        "w": r(w),
+        "h": r(h),
+    })))
 }
 
 pub fn apply(s: &mut StageState, v: &Value) -> Result<String, &'static str> {
@@ -424,7 +441,10 @@ mod tests {
         )
         .unwrap();
         // zoom capped at 8; the centre kept where the page still fills the view
-        assert_eq!(ev["view"], json!({ "z": 8.0, "cx": 0.0625, "cy": 0.7123 }));
+        assert_eq!(
+            ev["view"],
+            json!({ "z": 8.0, "cx": 0.0625, "cy": 0.7123, "w": 0.125, "h": 0.125 })
+        );
         let snap: Value = serde_json::from_str(&snapshot(&s)).unwrap();
         assert_eq!(snap["view"]["z"], 8.0);
         apply(&mut s, &json!({ "t": "stage_page", "page": 2 })).unwrap();
@@ -442,6 +462,40 @@ mod tests {
                 &json!({ "t": "stage_view", "view": { "z": "big" } })
             ),
             Err("view.z")
+        );
+    }
+
+    #[test]
+    fn a_view_can_be_a_region_of_any_shape() {
+        let mut s = StageState::default();
+        apply(&mut s, &doc_msg()).unwrap();
+        // a landscape iPad at its fit width: the whole width, the top half
+        let ev: Value = serde_json::from_str(
+            &apply(
+                &mut s,
+                &json!({ "t": "stage_view", "view": { "w": 1.0, "h": 0.5, "cx": 0.5, "cy": 0.1 } }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ev["view"],
+            json!({ "z": 1.0, "cx": 0.5, "cy": 0.25, "w": 1.0, "h": 0.5 })
+        );
+        // the whole page either way is no zoom
+        apply(
+            &mut s,
+            &json!({ "t": "stage_view", "view": { "w": 1.0, "h": 1.2, "cx": 0.5, "cy": 0.5 } }),
+        )
+        .unwrap();
+        assert!(s.view.is_none());
+        // one side without the other is a mistake
+        assert_eq!(
+            apply(
+                &mut s,
+                &json!({ "t": "stage_view", "view": { "w": 0.5, "cx": 0.5, "cy": 0.5 } })
+            ),
+            Err("view.w")
         );
     }
 
