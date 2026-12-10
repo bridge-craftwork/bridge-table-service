@@ -181,9 +181,14 @@ fn board_complete_msg(room_id: &str, inner: &crate::rooms::RoomInner) -> Option<
 }
 
 async fn handle(mut socket: WebSocket, state: SharedState) {
-    // First frame must be hello{ticket}.
+    // First frame must be hello{ticket} — or hello{stage_code} from a stage
+    // presenter (lesson-stage / the browser presenter page).
     let hello = match wait_for_hello(&mut socket, &state).await {
-        Some(h) => h,
+        Some(First::Hello(h)) => h,
+        Some(First::Presenter(code)) => {
+            handle_presenter(socket, state, code).await;
+            return;
+        }
         None => return, // error already sent / socket gone
     };
 
@@ -274,11 +279,22 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
 
     let mut room_events = room.events.subscribe();
     let mut session_events = session.notify.subscribe();
+    let stage = state.stage.room(&session.id).await;
+    let mut stage_events = stage.tx.subscribe();
+    let stage_snap = {
+        let s = stage.state.lock().await;
+        s.doc.is_some().then(|| crate::stage::snapshot(&s))
+    };
     let (mut tx, mut rx) = socket.split();
     if tx.send(Message::Text(welcome)).await.is_err()
         || tx.send(Message::Text(snapshot)).await.is_err()
     {
         return;
+    }
+    if let Some(s) = stage_snap {
+        if tx.send(Message::Text(s)).await.is_err() {
+            return;
+        }
     }
 
     loop {
@@ -341,6 +357,9 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => break,
                 }
+            }
+            staged = stage_events.recv() => {
+                if !forward_stage(&mut tx, &stage, staged).await { break; }
             }
             incoming = rx.next() => {
                 let Some(Ok(msg)) = incoming else { break };
@@ -553,15 +572,26 @@ async fn handle_teacher(
     broadcast_roster(&session).await;
 
     let mut session_events = session.notify.subscribe();
+    let stage = state.stage.room(&session.id).await;
+    let mut stage_events = stage.tx.subscribe();
     // The table the teacher is currently kibitzing, if any ({"t":"kibitz"}).
     let mut kibitz: Option<Arc<Room>> = None;
     let mut kibitz_events: Option<tokio::sync::broadcast::Receiver<String>> = None;
 
+    let stage_snap = {
+        let s = stage.state.lock().await;
+        s.doc.is_some().then(|| crate::stage::snapshot(&s))
+    };
     let (mut tx, mut rx) = socket.split();
     if tx.send(Message::Text(welcome)).await.is_err()
         || tx.send(Message::Text(lobby)).await.is_err()
     {
         return;
+    }
+    if let Some(s) = stage_snap {
+        if tx.send(Message::Text(s)).await.is_err() {
+            return;
+        }
     }
 
     loop {
@@ -584,6 +614,9 @@ async fn handle_teacher(
                     }
                     Err(_) => break,
                 }
+            }
+            staged = stage_events.recv() => {
+                if !forward_stage(&mut tx, &stage, staged).await { break; }
             }
             broadcasted = recv_opt(&mut kibitz_events) => {
                 let Some(room) = &kibitz else { continue };
@@ -622,6 +655,22 @@ async fn handle_teacher(
                     continue;
                 };
                 match v["t"].as_str() {
+                    // A pairing code for lesson-stage / the presenter page (replaces any earlier one).
+                    Some("stage_pair") => {
+                        let code = state.stage.pair(&session.id).await;
+                        let st = stage.state.lock().await;
+                        let reply = json!({ "t": "stage_code", "code": code, "expires_in": crate::stage::CODE_TTL.as_secs(), "presenter": st.presenter_connected }).to_string();
+                        drop(st);
+                        if tx.send(Message::Text(reply)).await.is_err() { break; }
+                    }
+                    // Take the stage down for everyone (the presenter can put it back up).
+                    Some("stage_end") => {
+                        let mut st = stage.state.lock().await;
+                        if let Ok(frame) = crate::stage::apply(&mut st, &v) {
+                            drop(st);
+                            let _ = stage.tx.send(frame);
+                        }
+                    }
                     Some("kibitz") => {
                         let Some(table_id) = v["table"].as_str() else {
                             let _ = tx.send(Message::Text(err_msg("bad_table", "kibitz.table missing"))).await;
@@ -657,6 +706,101 @@ async fn handle_teacher(
     broadcast_roster(&session).await;
     session.notify_lobby();
     tracing::info!(event = "ws_left", sub = %ticket.sub, role = "teacher", session = %session.id, "");
+}
+
+// ---------------------------------------------------------------------------
+// The stage (src/stage.rs): presenter connection, and forwarding to viewers
+// ---------------------------------------------------------------------------
+
+/// Forward one stage broadcast to a viewer. Returns false when the socket is gone.
+async fn forward_stage(
+    tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    stage: &Arc<crate::stage::StageRoom>,
+    got: Result<String, tokio::sync::broadcast::error::RecvError>,
+) -> bool {
+    match got {
+        Ok(frame) => tx.send(Message::Text(frame)).await.is_ok(),
+        // Fell behind (a burst of strokes): resend the whole stage.
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+            let snap = {
+                let s = stage.state.lock().await;
+                crate::stage::snapshot(&s)
+            };
+            tx.send(Message::Text(snap)).await.is_ok()
+        }
+        Err(_) => true,
+    }
+}
+
+/// lesson-stage (or the browser presenter page), joined with a pairing code.
+/// Everything it sends is a stage_* frame; each is applied to the session's
+/// stage and broadcast to every connection in the session.
+async fn handle_presenter(mut socket: WebSocket, state: SharedState, code: String) {
+    let Some(session_id) = state.stage.session_for(&code).await else {
+        let _ = socket
+            .send(Message::Text(err_msg(
+                "bad_code",
+                "that pairing code isn't current — get a new one from the console",
+            )))
+            .await;
+        return;
+    };
+    if state.rooms.get_session(&session_id).await.is_none() {
+        let _ = socket
+            .send(Message::Text(err_msg(
+                "unknown_session",
+                "the class session has ended",
+            )))
+            .await;
+        return;
+    }
+    let stage = state.stage.room(&session_id).await;
+    let welcome = {
+        let mut s = stage.state.lock().await;
+        s.presenter_connected = true;
+        json!({ "t": "stage_welcome", "session_id": session_id, "stage": serde_json::from_str::<Value>(&crate::stage::snapshot(&s)).unwrap_or(Value::Null) }).to_string()
+    };
+    let _ = stage
+        .tx
+        .send(json!({ "t": "stage_ev", "kind": "presenter", "connected": true }).to_string());
+    tracing::info!(event = "stage_presenter_joined", session = %session_id, "");
+    let (mut tx, mut rx) = socket.split();
+    if tx.send(Message::Text(welcome)).await.is_err() {
+        return;
+    }
+    let mut ping = tokio::time::interval(std::time::Duration::from_secs(25));
+    loop {
+        tokio::select! {
+            _ = ping.tick() => {
+                if state.rooms.get_session(&session_id).await.is_none() {
+                    let _ = tx.send(Message::Text(json!({ "t": "event", "kind": "session_closed" }).to_string())).await;
+                    break;
+                }
+                if tx.send(Message::Text(json!({ "t": "ping" }).to_string())).await.is_err() { break; }
+            }
+            incoming = rx.next() => {
+                let Some(Ok(msg)) = incoming else { break };
+                let Message::Text(text) = msg else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                    let _ = tx.send(Message::Text(err_msg("bad_json", "unparseable message"))).await;
+                    continue;
+                };
+                if v["t"] == "pong" { continue; }
+                let result = { let mut s = stage.state.lock().await; crate::stage::apply(&mut s, &v) };
+                match result {
+                    Ok(frame) => { let _ = stage.tx.send(frame); }
+                    Err(code) => {
+                        if tx.send(Message::Text(err_msg(code, "stage message rejected"))).await.is_err() { break; }
+                    }
+                }
+            }
+        }
+    }
+    stage.state.lock().await.presenter_connected = false;
+    let _ = stage
+        .tx
+        .send(json!({ "t": "stage_ev", "kind": "presenter", "connected": false }).to_string());
+    tracing::info!(event = "stage_presenter_left", session = %session_id, "");
 }
 
 /// Await a broadcast on an optional receiver; pends forever when there is
@@ -1143,7 +1287,14 @@ struct Hello {
     requested_seat: Option<Direction>,
 }
 
-async fn wait_for_hello(socket: &mut WebSocket, state: &SharedState) -> Option<Hello> {
+/// What the first frame asked for.
+enum First {
+    Hello(Hello),
+    /// `{"t":"hello","stage_code":"123456"}` — a stage presenter.
+    Presenter(String),
+}
+
+async fn wait_for_hello(socket: &mut WebSocket, state: &SharedState) -> Option<First> {
     let msg = socket.recv().await?.ok()?;
     let Message::Text(text) = msg else {
         let _ = socket
@@ -1172,6 +1323,9 @@ async fn wait_for_hello(socket: &mut WebSocket, state: &SharedState) -> Option<H
             .await;
         return None;
     }
+    if let Some(code) = v["stage_code"].as_str() {
+        return Some(First::Presenter(code.to_string()));
+    }
     let Some(token) = v["ticket"].as_str() else {
         let _ = socket
             .send(Message::Text(err_msg("no_ticket", "hello.ticket missing")))
@@ -1179,7 +1333,7 @@ async fn wait_for_hello(socket: &mut WebSocket, state: &SharedState) -> Option<H
         return None;
     };
     match verify_ticket(token, &state.ticket_secret) {
-        Ok(ticket) => Some(Hello {
+        Ok(ticket) => Some(First::Hello(Hello {
             ticket,
             bot_override: v["bot"].as_str().and_then(crate::rooms::BotMode::parse),
             as_player: v["as_player"].as_bool().unwrap_or(false),
@@ -1187,7 +1341,7 @@ async fn wait_for_hello(socket: &mut WebSocket, state: &SharedState) -> Option<H
                 .as_str()
                 .and_then(|s| s.chars().next())
                 .and_then(Direction::from_char),
-        }),
+        })),
         Err(e) => {
             let _ = socket
                 .send(Message::Text(err_msg("bad_ticket", &e.to_string())))

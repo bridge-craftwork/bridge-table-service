@@ -5,6 +5,8 @@ pub struct Config {
     pub log_level: String,
     pub log_format: String,
     pub database_path: String,
+    /// Where the stage keeps uploaded PDFs and pictures (by content hash).
+    pub stage_dir: String,
     pub dashboard_secret: String,
     pub ticket_secret: String,
     /// BEN cardplay engine. On the droplet set `BEN_URL=http://ben:8085`
@@ -35,6 +37,7 @@ impl Config {
             log_level: env_or("LOG_LEVEL", "info"),
             log_format: env_or("LOG_FORMAT", "json"),
             database_path: env_or("DATABASE_PATH", "./data/bridge-table-service.db"),
+            stage_dir: env_or("STAGE_DIR", "./data/stage"),
             dashboard_secret: std::env::var("DASHBOARD_SECRET")
                 .context("DASHBOARD_SECRET is required")?,
             ticket_secret: std::env::var("TICKET_SECRET").context("TICKET_SECRET is required")?,

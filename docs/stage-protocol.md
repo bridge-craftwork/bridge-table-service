@@ -1,0 +1,70 @@
+# The stage: mirroring the teacher's lesson to the class
+
+The teacher presents from lesson-stage on an iPad (or the browser presenter
+page in Bridge Classroom). Students see the same page and the same Pencil ink
+on their class page, drawn by their own browser: no video. The table service
+relays it, because students in a class session are already connected here.
+
+Code: `src/stage.rs` (state, validation, pairing, blob store),
+`src/routes/stage.rs` (HTTP blobs), `src/routes/ws.rs` (presenter connection,
+forwarding to viewers). Smoke test: `scripts/stage-smoke.mjs`.
+
+## Pairing
+
+1. The teacher console sends `{"t":"stage_pair"}` on its session connection
+   and gets `{"t":"stage_code","code":"472916","expires_in":43200,"presenter":false}`.
+   A new code replaces the session's previous one; codes last 12 hours and stop
+   working when the session closes.
+2. The presenter opens a WebSocket to `/ws` and sends
+   `{"t":"hello","stage_code":"472916"}` as its first frame. The reply is
+   `{"t":"stage_welcome","session_id":"…","stage":{…snapshot…}}` so a presenter
+   that reconnects can pick up where it was.
+
+The code only lets its holder present to that one session.
+
+## Documents (HTTP)
+
+| | |
+|---|---|
+| `POST /stage/blob` | body = the PDF or picture (≤ 40 MB), header `x-stage-code: <code>` → `{"hash":"<sha256 hex>","bytes":N}` |
+| `GET /stage/blob/:hash` | the file, `Cache-Control: immutable` |
+
+Files are stored by content hash, so re-sending the same PDF costs nothing.
+CORS allows the Bridge Classroom origins, `*.github.io` and local Vite.
+
+## Presenter → service
+
+| frame | meaning |
+|---|---|
+| `{"t":"stage_doc","doc":{"hash","kind":"pdf"\|"image","name","pages"},"page":1}` | put a document on stage (upload it first) |
+| `{"t":"stage_page","page":N}` | turn to page N (clamped to the document) |
+| `{"t":"stage_stroke","page":N,"stroke":{"id","tool":"pen"\|"highlighter"\|"marker","color":"#rrggbb","width":W,"points":[[x,y],…]}}` | one finished stroke |
+| `{"t":"stage_erase","page":N,"ids":["…"]}` | remove strokes |
+| `{"t":"stage_clear","page":N}` | remove all ink on a page |
+| `{"t":"stage_end"}` | take the stage down (the console can send this too) |
+
+**Coordinates are page-relative:** `x` and `y` run 0–1 across the page's width
+and height (PDF page box), and `width` is a fraction of the page width. A
+viewer at any size scales them. Points are rounded to three decimals (~0.6 pt
+on a letter page). Limits: 5,000 points per stroke, 4,000 strokes per page.
+A rejected frame gets `{"t":"error","code":…}` back to the presenter only.
+
+Ink is kept per document and page, so returning to an earlier PDF in the same
+class shows its ink again.
+
+## Service → everyone in the session
+
+- On join (if something is on stage) and after every `stage_doc` / `stage_end`:
+  `{"t":"stage","doc":{…}|null,"page":N,"strokes":{"<page>":[stroke,…]},"presenter":true|false}`
+- Changes: `{"t":"stage_ev","kind":"page"|"stroke"|"erase"|"clear","page":N,…}`
+  with `stroke` or `ids` as sent.
+- `{"t":"stage_ev","kind":"presenter","connected":bool}` when the presenter joins or leaves.
+
+A viewer that falls behind gets a fresh `stage` snapshot instead of the missed
+changes.
+
+## Not yet
+
+Ink while it is being drawn (strokes arrive when the Pencil lifts), a pointer
+dot, and zoomed views. Pictures of web pages arrive as `kind:"image"`
+documents with one page.
