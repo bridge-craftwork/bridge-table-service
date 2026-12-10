@@ -204,11 +204,24 @@ pub fn clean_stroke(v: &Value) -> Result<Value, &'static str> {
         if !(-0.05..=1.05).contains(&x) || !(-0.05..=1.05).contains(&y) {
             return Err("stroke.points");
         }
-        // three decimals is ~0.6pt on a letter page: plenty, and half the bytes
-        out.push(json!([
-            (x * 1000.0).round() / 1000.0,
-            (y * 1000.0).round() / 1000.0
-        ]));
+        // four decimals (~0.06pt on a letter page): three made visible steps
+        // in a stroke once the presenter zoomed in a few times
+        let (x, y) = (
+            (x * 10000.0).round() / 10000.0,
+            (y * 10000.0).round() / 10000.0,
+        );
+        // an optional third number: the nib's width at this point (pressure),
+        // as a fraction of the page width
+        match a.get(2) {
+            None => out.push(json!([x, y])),
+            Some(w) => {
+                let w = w
+                    .as_f64()
+                    .filter(|w| *w > 0.0 && *w <= 0.2)
+                    .ok_or("stroke.points")?;
+                out.push(json!([x, y, (w * 100000.0).round() / 100000.0]));
+            }
+        }
     }
     Ok(json!({ "id": id, "tool": tool, "color": color, "width": width, "points": out }))
 }
@@ -365,10 +378,10 @@ mod tests {
         let mut s = StageState::default();
         let snap: Value = serde_json::from_str(&apply(&mut s, &doc_msg()).unwrap()).unwrap();
         assert_eq!(snap["doc"]["pages"], 12);
-        let st = json!({ "t": "stage_stroke", "page": 2, "stroke": { "id": "s1", "tool": "pen", "color": "#d32f2f", "width": 0.004, "points": [[0.1, 0.2], [0.30049, 0.4]] } });
+        let st = json!({ "t": "stage_stroke", "page": 2, "stroke": { "id": "s1", "tool": "pen", "color": "#d32f2f", "width": 0.004, "points": [[0.1, 0.2], [0.300049, 0.4]] } });
         let ev: Value = serde_json::from_str(&apply(&mut s, &st).unwrap()).unwrap();
         assert_eq!(ev["kind"], "stroke");
-        assert_eq!(ev["stroke"]["points"][1][0], 0.3); // rounded to three places
+        assert_eq!(ev["stroke"]["points"][1][0], 0.3); // rounded to four places
         let snap: Value = serde_json::from_str(&snapshot(&s)).unwrap();
         assert_eq!(snap["strokes"]["2"].as_array().unwrap().len(), 1);
     }
@@ -497,6 +510,17 @@ mod tests {
             ),
             Err("view.w")
         );
+    }
+
+    #[test]
+    fn a_point_can_carry_its_own_width() {
+        let ok =
+            json!({ "id": "k1", "width": 0.004, "points": [[0.1, 0.2, 0.0021234], [0.3, 0.4]] });
+        let st = clean_stroke(&ok).unwrap();
+        assert_eq!(st["points"][0], json!([0.1, 0.2, 0.00212]));
+        assert_eq!(st["points"][1], json!([0.3, 0.4]));
+        let bad = json!({ "id": "k1", "width": 0.004, "points": [[0.1, 0.2, 5.0]] });
+        assert_eq!(clean_stroke(&bad), Err("stroke.points"));
     }
 
     #[tokio::test]
