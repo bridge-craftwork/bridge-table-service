@@ -38,6 +38,7 @@ CORS allows the Bridge Classroom origins, `*.github.io` and local Vite.
 |---|---|
 | `{"t":"stage_doc","doc":{"hash","kind":"pdf"\|"image","name","pages"},"page":1}` | put a document on stage (upload it first) |
 | `{"t":"stage_page","page":N}` | turn to page N (clamped to the document) |
+| `{"t":"stage_view","view":{"z":Z,"cx":X,"cy":Y}}` | zoom: Z in 1–8 (1 or `"view":null` = the whole page); X, Y = the page-relative point at the centre of the view, kept where the zoomed page still fills it. A page turn or a new document resets to the whole page. Send it throttled while pinching (~20 a second). |
 | `{"t":"stage_stroke","page":N,"stroke":{"id","tool":"pen"\|"highlighter"\|"marker","color":"#rrggbb","width":W,"points":[[x,y],…]}}` | one finished stroke |
 | `{"t":"stage_erase","page":N,"ids":["…"]}` | remove strokes |
 | `{"t":"stage_clear","page":N}` | remove all ink on a page |
@@ -56,7 +57,7 @@ class shows its ink again.
 
 - On join (if something is on stage) and after every `stage_doc` / `stage_end`:
   `{"t":"stage","doc":{…}|null,"page":N,"strokes":{"<page>":[stroke,…]},"presenter":true|false}`
-- Changes: `{"t":"stage_ev","kind":"page"|"stroke"|"erase"|"clear","page":N,…}`
+- Changes: `{"t":"stage_ev","kind":"page"|"stroke"|"erase"|"clear","page":N,…}`; a zoom is `{"t":"stage_ev","kind":"view","view":{…}|null}` (the snapshot carries `"view"` too). Viewers show the presenter's zoom: the view keeps the page's aspect, so every screen shows the same region.
   with `stroke` or `ids` as sent.
 - `{"t":"stage_ev","kind":"presenter","connected":bool}` when the presenter joins or leaves.
 
