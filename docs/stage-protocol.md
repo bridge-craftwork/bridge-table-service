@@ -39,15 +39,17 @@ CORS allows the Bridge Classroom origins, `*.github.io` and local Vite.
 | `{"t":"stage_doc","doc":{"hash","kind":"pdf"\|"image","name","pages"},"page":1}` | put a document on stage (upload it first) |
 | `{"t":"stage_page","page":N}` | turn to page N (clamped to the document) |
 | `{"t":"stage_view","view":{"w":W,"h":H,"cx":X,"cy":Y}}` | the region of the page the presenter can see: W × H as fractions of the page's width and height (each 1/8–1; a landscape iPad at its fit width is about `w:1, h:0.5`), centred on the page-relative point X, Y, which is kept where the region stays on the page. Or `{"z":Z,"cx":X,"cy":Y}`: a page-shaped region 1/Z across. `"view":null`, or a region covering the whole page, is the whole page. A page turn or a new document resets to the whole page. Send it throttled while pinching (~20 a second). |
-| `{"t":"stage_stroke","page":N,"stroke":{"id","tool":"pen"\|"highlighter"\|"marker","color":"#rrggbb","width":W,"points":[[x,y],…]}}` | one finished stroke; one with an id already on the page replaces it (so a reconnecting presenter can resend its ink) |
+| `{"t":"stage_stroke","page":N,"stroke":{"id","tool":"pen"\|"highlighter"\|"marker","color":"#rrggbb","width":W,"points":[[x,y],…]}}` | one finished stroke (a point may be `[x,y,w]`, w = the pen width there); one with an id already on the page replaces it (so a reconnecting presenter can resend its ink) |
 | `{"t":"stage_erase","page":N,"ids":["…"]}` | remove strokes |
 | `{"t":"stage_clear","page":N}` | remove all ink on a page |
 | `{"t":"stage_end"}` | take the stage down (the console can send this too) |
 
 **Coordinates are page-relative:** `x` and `y` run 0–1 across the page's width
 and height (PDF page box), and `width` is a fraction of the page width. A
-viewer at any size scales them. Points are rounded to three decimals (~0.6 pt
-on a letter page). Limits: 5,000 points per stroke, 4,000 strokes per page.
+viewer at any size scales them. A point may carry a third number, the pen's width
+there (pressure) as a fraction of the page width: `[x, y, w]`; `width` is
+then the stroke's average. Points are rounded to four decimals (~0.06 pt
+on a letter page; three showed steps in a stroke at 8× zoom). Limits: 5,000 points per stroke, 4,000 strokes per page.
 A rejected frame gets `{"t":"error","code":…}` back to the presenter only.
 
 Ink is kept per document and page, so returning to an earlier PDF in the same
