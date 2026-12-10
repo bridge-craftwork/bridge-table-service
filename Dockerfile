@@ -18,7 +18,11 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs && \
 # Real service source last so service-only edits leave dep layers cached.
 COPY src/ ./src/
 COPY wwwroot/ ./wwwroot/
-RUN cargo build --release
+# Touch the entry point so cargo always rebuilds the service crate. When the
+# dependency layer comes from cache (Cargo.lock unchanged), the copied sources
+# can carry timestamps older than the cached `fn main() {}` stub's, and cargo
+# would ship the stub: a binary that exits 0 at once with no output.
+RUN touch src/main.rs && cargo build --release
 
 # ---- runtime ----
 FROM debian:bookworm-slim
