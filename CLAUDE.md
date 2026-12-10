@@ -4,7 +4,7 @@ This file provides guidance to Claude Code when working with this repository.
 
 ## Project Overview
 
-`bridge-table-service` is an axum WebSocket service hosting live bridge tables: seat management, legality-checked bidding/play, and bot seats (BBA bidding, BEN cardplay, bridge-rulebot fallback). See [README.md](README.md) for endpoints, bot modes, and deploy workflow (`justfile`).
+`bridge-table-service` is an axum WebSocket service hosting live bridge tables: seat management, legality-checked bidding/play, and bot seats (Rusty bidding via rusty-seat-service, with BBA behind `BID_BOT=bba`; BEN-API cardplay, served by CardBot; bridge-rulebot fallback). See [README.md](README.md) for endpoints, bot modes, and deploy workflow (`justfile`).
 
 ## Build & Test Commands
 

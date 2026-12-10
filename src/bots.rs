@@ -6,7 +6,9 @@
 //! reconnects. One exception: a human declarer plays the dummy's cards, so
 //! the dummy seat is driven by whoever controls the declarer seat, not a
 //! bot. This mirrors the frontend's pluggable-bot design (`cardplayBots.js`):
-//! bidding is BBA (prefix-cached, see `bba`); cardplay defaults to the instant
+//! bidding is Rusty (see `rusty`; its alert and explanation travel with the
+//! call to the table) or, with `BID_BOT=bba`, BBA (prefix-cached, see
+//! `bba`); cardplay defaults to the instant
 //! rule-based `bridge-rulebot` (BotMode::Rules), BEN (see `ben`) opt-in via
 //! `bot:real`;
 //! and every suggestion is validated through the engine with `RandomLegal`
@@ -22,6 +24,7 @@
 
 pub mod bba;
 pub mod ben;
+pub mod rusty;
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -33,7 +36,7 @@ use serde_json::json;
 
 use crate::engine::auction;
 use crate::rooms::{BotMode, Room};
-use crate::table::{Action, BoardSetup, Phase, PlayLine};
+use crate::table::{Action, BidNote, BoardSetup, Phase, PlayLine};
 
 /// Pacing, matching the solo client's feel (useCardPlay.js): a beat between
 /// plays, a longer beat after a completed trick.
@@ -47,16 +50,61 @@ static CLIENTS: OnceCell<Clients> = OnceCell::new();
 struct Clients {
     ben: ben::BenClient,
     bba: bba::BbaClient,
+    rusty: rusty::RustyClient,
+    bid_bot: BidBot,
+}
+
+/// Which engine bids for bot seats (`BID_BOT`), process-wide. Every
+/// `BotMode` bids with it; the mode picks only the cardplay bot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BidBot {
+    /// Rusty via rusty-seat-service's `/bid`, with explanations. Default.
+    #[default]
+    Rusty,
+    /// BBA's predicted-auction API (the pre-2026-12 engine), kept as a
+    /// fallback switch.
+    Bba,
+}
+
+impl BidBot {
+    /// `rusty` or `bba`, case-insensitive.
+    pub fn parse(s: &str) -> Option<BidBot> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rusty" => Some(BidBot::Rusty),
+            "bba" => Some(BidBot::Bba),
+            _ => None,
+        }
+    }
+
+    /// The env/log name.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BidBot::Rusty => "rusty",
+            BidBot::Bba => "bba",
+        }
+    }
+}
+
+/// Startup configuration for the bot backends (from `Config`).
+pub struct BotConfig<'a> {
+    pub ben_url: &'a str,
+    pub bba_url: &'a str,
+    pub rusty_url: &'a str,
+    pub rusty_card: &'a str,
+    pub bid_bot: BidBot,
+    /// Per-call BEN budget (`BOT_TIMEOUT_MS`); the bidding clients keep
+    /// their own fixed budgets (bidding shouldn't stall an auction that long).
+    pub ben_timeout: Duration,
 }
 
 /// Initialize the HTTP bot backends and fire the BEN pre-warm (the first
 /// BEN call after idle costs ~10-20s; warming at startup absorbs it).
-/// `ben_timeout` is the per-call BEN budget (`BOT_TIMEOUT_MS`); BBA keeps
-/// its own fixed budget (bidding shouldn't stall an auction that long).
-pub fn init(ben_url: &str, bba_url: &str, ben_timeout: Duration) {
+pub fn init(cfg: BotConfig<'_>) -> anyhow::Result<()> {
     let clients = Clients {
-        ben: ben::BenClient::new(ben_url, ben_timeout),
-        bba: bba::BbaClient::new(bba_url),
+        ben: ben::BenClient::new(cfg.ben_url, cfg.ben_timeout),
+        bba: bba::BbaClient::new(cfg.bba_url),
+        rusty: rusty::RustyClient::new(cfg.rusty_url, cfg.rusty_card)?,
+        bid_bot: cfg.bid_bot,
     };
     clients.ben.warm();
     if CLIENTS.set(clients).is_err() {
@@ -64,11 +112,15 @@ pub fn init(ben_url: &str, bba_url: &str, ben_timeout: Duration) {
     }
     tracing::info!(
         event = "bots_initialized",
-        ben_url,
-        bba_url,
-        ben_timeout_ms = ben_timeout.as_millis() as u64,
+        ben_url = cfg.ben_url,
+        bid_bot = cfg.bid_bot.as_str(),
+        bba_url = cfg.bba_url,
+        rusty_url = cfg.rusty_url,
+        rusty_card = cfg.rusty_card,
+        ben_timeout_ms = cfg.ben_timeout.as_millis() as u64,
         ""
     );
+    Ok(())
 }
 
 fn clients() -> Option<&'static Clients> {
@@ -207,8 +259,10 @@ enum Pending {
         // recorded play line, and `Play` is already boxed (clippy large-enum).
         board: Box<BoardSetup>,
         calls: Vec<Call>,
-        /// PassBot: this seat's side is set to always pass — skip BBA.
+        /// PassBot: this seat's side is set to always pass — skip the bidder.
         pass: bool,
+        /// The opponents' explained calls, for Rusty's `meanings`.
+        meanings: Option<String>,
     },
     Play(Box<PlayPending>),
 }
@@ -295,6 +349,11 @@ async fn act_once(room: &Room) -> bool {
                 board: Box::new(inner.table.board.clone()),
                 calls: f.calls.clone(),
                 pass: inner.pass_sides.contains(&crate::sessions::Side::of(seat)),
+                meanings: rusty::meanings_for(
+                    seat,
+                    inner.table.board.dealer,
+                    &inner.table.auction_notes(&f.calls),
+                ),
             },
             Phase::Play => {
                 let remaining = inner.table.remaining(seat, &f);
@@ -338,10 +397,11 @@ async fn act_once(room: &Room) -> bool {
         }
     };
 
-    // Phase B: choose. May take seconds (BBA/BEN over HTTP); the state
+    // Phase B: choose. May take seconds (BBA/BEN over HTTP; Rusty is fast); the state
     // lock is not held, so humans keep acting and undo keeps working.
-    // Random and Rules modes are instant and never call BBA/BEN.
+    // Random and Rules cardplay is instant and never calls BEN.
     let mode = room.bot_mode();
+    let mut note: Option<BidNote> = None;
     let (seq, action, via, opening_lead) = match pending {
         Pending::Bid {
             seat,
@@ -349,8 +409,9 @@ async fn act_once(room: &Room) -> bool {
             board,
             calls,
             pass,
+            meanings,
         } => {
-            // Bidding is ALWAYS real (BBA) in every bot mode — an all-pass
+            // Bidding is ALWAYS real (Rusty, or BBA) in every bot mode — an all-pass
             // auction is useless for watching or practising cardplay, whatever
             // the cardplay engine. Bot mode selects only the CARDPLAY bot
             // (below). Rules/Slow adopted this 2026-07-02; Random was left
@@ -358,13 +419,16 @@ async fn act_once(room: &Room) -> bool {
             // a "Test players" join flipped the sticky room mode to random
             // (Rick, 2026-07-06).
             // PassBot: this side always passes (BBO-style bidding practice) —
-            // skip BBA entirely. Cardplay is unaffected (handled below).
+            // skip the bidder entirely. Cardplay is unaffected (handled below).
             let (call, via) = if pass {
                 (Call::Pass, "passbot")
             } else {
                 match mode {
                     BotMode::Real | BotMode::Rules | BotMode::Slow | BotMode::Random => {
-                        choose_call(room, &board, &calls).await
+                        let (call, via, n) =
+                            choose_call(room, seat, &board, &calls, meanings.as_deref()).await;
+                        note = n;
+                        (call, via)
                     }
                 }
             };
@@ -427,17 +491,28 @@ async fn act_once(room: &Room) -> bool {
     };
     let f2 = inner.table.fold();
     let event = match &action {
-        Action::Call { seat, call } => json!({
-            "t": "event",
-            "table_id": room.id,
-            "seq": new_seq,
-            "kind": "bid_made",
-            "seat": seat.to_char().to_string(),
-            "call": call.to_pbn(),
-            "by_bot": true,
-            "via": via,
-            "next_to_act": f2.next_to_act.map(|d| d.to_char().to_string()),
-        }),
+        Action::Call { seat, call } => {
+            let mut ev = json!({
+                "t": "event",
+                "table_id": room.id,
+                "seq": new_seq,
+                "kind": "bid_made",
+                "seat": seat.to_char().to_string(),
+                "call": call.to_pbn(),
+                "by_bot": true,
+                "via": via,
+                "next_to_act": f2.next_to_act.map(|d| d.to_char().to_string()),
+            });
+            // The bot's explanation of its call (Rusty): `alert` and
+            // `explanation` on the event, and kept for snapshots'
+            // `auction_notes`.
+            if let Some(n) = note.take() {
+                ev["alert"] = json!(n.alert);
+                ev["explanation"] = json!(n.explanation);
+                inner.table.set_note(f2.calls.len().saturating_sub(1), n);
+            }
+            ev
+        }
         Action::Play { seat, card } => {
             let trick_done = match &f2.current_trick {
                 None => true,
@@ -505,11 +580,71 @@ async fn act_once(room: &Room) -> bool {
     true
 }
 
-/// Pick a bot call: BBA via the room's prefix cache, falling back to Pass
-/// (always legal mid-auction) on any failure. Holding the cache lock across
-/// the HTTP call serializes BBA requests per room — deliberate: concurrent
-/// bot turns must not double-request. The state mutex is NOT held here.
-async fn choose_call(room: &Room, board: &BoardSetup, calls: &[Call]) -> (Call, &'static str) {
+/// Pick a bot call with the configured bidder (`BID_BOT`), falling back to
+/// Pass (always legal mid-auction) on any failure or illegal suggestion.
+/// Rusty's answer comes with its explanation, returned as a `BidNote`.
+async fn choose_call(
+    room: &Room,
+    seat: Direction,
+    board: &BoardSetup,
+    calls: &[Call],
+    meanings: Option<&str>,
+) -> (Call, &'static str, Option<BidNote>) {
+    match clients().map(|c| c.bid_bot) {
+        Some(BidBot::Rusty) => rusty_call(seat, board, calls, meanings).await,
+        Some(BidBot::Bba) => {
+            let (call, via) = bba_call(room, board, calls).await;
+            (call, via, None)
+        }
+        None => (Call::Pass, "fallback", None),
+    }
+}
+
+/// Rusty's call for `seat`: one stateless `/bid`, legality-checked.
+async fn rusty_call(
+    seat: Direction,
+    board: &BoardSetup,
+    calls: &[Call],
+    meanings: Option<&str>,
+) -> (Call, &'static str, Option<BidNote>) {
+    let Some(clients) = clients() else {
+        return (Call::Pass, "fallback", None);
+    };
+    let hand = board.deal.hand(seat).to_pbn();
+    let ctx = ben::calls_to_ctx(calls);
+    let req = rusty::BidRequest {
+        hand_pbn: &hand,
+        seat,
+        dealer: board.dealer,
+        vul: board.vulnerable,
+        ctx: &ctx,
+        meanings,
+    };
+    match clients.rusty.bid(&req).await {
+        Ok(bid) if auction::is_legal(board.dealer, calls, &bid.call) => {
+            let note = (!bid.explanation.is_empty() || bid.alert).then(|| BidNote {
+                call: bid.call.clone(),
+                alert: bid.alert,
+                explanation: bid.explanation,
+            });
+            (bid.call, "rusty", note)
+        }
+        Ok(bid) => {
+            tracing::warn!(event = "rusty_call_illegal", call = %bid.call.to_pbn(), ctx = %ctx, "falling back to Pass");
+            (Call::Pass, "fallback", None)
+        }
+        Err(e) => {
+            tracing::warn!(event = "rusty_failed", error = %format!("{e:#}"), "falling back to Pass");
+            (Call::Pass, "fallback", None)
+        }
+    }
+}
+
+/// BBA via the room's prefix cache, falling back to Pass on any failure.
+/// Holding the cache lock across the HTTP call serializes BBA requests per
+/// room — deliberate: concurrent bot turns must not double-request. The
+/// state mutex is NOT held here.
+async fn bba_call(room: &Room, board: &BoardSetup, calls: &[Call]) -> (Call, &'static str) {
     let mut cache = room.bba_cache.lock().await;
     if let Some(call) = bba::continuation(&cache, calls) {
         if auction::is_legal(board.dealer, calls, &call) {

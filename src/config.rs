@@ -12,8 +12,17 @@ pub struct Config {
     /// BEN cardplay engine. On the droplet set `BEN_URL=http://ben:8085`
     /// (same bridge-net docker network) instead of the public hostname.
     pub ben_url: String,
-    /// BBA bidding engine (Windows-VM-hosted, public URL only).
+    /// BBA bidding engine (Windows-VM-hosted, public URL only). Used only
+    /// with `BID_BOT=bba`.
     pub bba_url: String,
+    /// rusty-seat-service (Rusty bidding, BEN-compatible `/bid`). On the
+    /// droplet set `RUSTY_URL=http://rusty-seat-service:8006` (same
+    /// bridge-net docker network).
+    pub rusty_url: String,
+    /// The stock convention card Rusty bids with (`RUSTY_CARD`).
+    pub rusty_card: String,
+    /// Which engine bids for bot seats: `rusty` (default) or `bba`.
+    pub bid_bot: crate::bots::BidBot,
     /// Per-call budget for BEN cardplay requests, in milliseconds. Leads
     /// and early plays routinely need >8s even on a warm BEN; the
     /// RandomLegal fallback still catches anything slower than this.
@@ -43,6 +52,13 @@ impl Config {
             ticket_secret: std::env::var("TICKET_SECRET").context("TICKET_SECRET is required")?,
             ben_url: env_or("BEN_URL", "https://ben.bridge-craftwork.com"),
             bba_url: env_or("BBA_URL", "https://bba.harmonicsystems.com"),
+            rusty_url: env_or("RUSTY_URL", "https://rusty-seat.bridge-craftwork.com"),
+            rusty_card: env_or("RUSTY_CARD", "21GF-DEFAULT"),
+            bid_bot: {
+                let v = env_or("BID_BOT", "rusty");
+                crate::bots::BidBot::parse(&v)
+                    .with_context(|| format!("BID_BOT={v:?} (expected rusty or bba)"))?
+            },
             bot_timeout_ms: env_or("BOT_TIMEOUT_MS", "20000")
                 .parse()
                 .context("BOT_TIMEOUT_MS")?,

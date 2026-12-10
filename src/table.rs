@@ -158,9 +158,31 @@ impl Folded {
     }
 }
 
+/// A bot's explanation of one of its calls (Rusty's `alert` and
+/// `explanation`), shown to the table as the call's meaning.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BidNote {
+    /// The call explained — a note applies only while the auction still
+    /// holds this call at its index.
+    pub call: Call,
+    pub alert: bool,
+    pub explanation: String,
+}
+
+impl BidNote {
+    /// Wire form, as in a snapshot's `auction_notes`.
+    pub fn to_json(&self) -> Value {
+        json!({ "alert": self.alert, "explanation": self.explanation })
+    }
+}
+
 pub struct TableState {
     pub board: BoardSetup,
     pub actions: Vec<Action>,
+    /// Bot explanations by call index (auction position). Side data, not
+    /// part of the log: a new board starts empty, undo prunes it, and
+    /// `auction_notes` re-checks each entry against the folded auction.
+    notes: std::collections::BTreeMap<usize, BidNote>,
 }
 
 impl TableState {
@@ -168,7 +190,23 @@ impl TableState {
         Self {
             board,
             actions: Vec::new(),
+            notes: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Record the explanation of the call at auction position `index`.
+    pub fn set_note(&mut self, index: usize, note: BidNote) {
+        self.notes.insert(index, note);
+    }
+
+    /// The explanations aligned with `calls` (the folded auction): `None`
+    /// where no bot explained the call actually standing at that index.
+    pub fn auction_notes(&self, calls: &[Call]) -> Vec<Option<BidNote>> {
+        calls
+            .iter()
+            .enumerate()
+            .map(|(i, call)| self.notes.get(&i).filter(|n| n.call == *call).cloned())
+            .collect()
     }
 
     /// Current sequence number = number of applied actions.
@@ -231,6 +269,8 @@ impl TableState {
             return Err("cannot undo forward".into());
         }
         self.actions.truncate(to_seq);
+        let calls = self.fold().calls.len();
+        self.notes.retain(|i, _| *i < calls);
         Ok(self.actions.len())
     }
 
@@ -477,6 +517,11 @@ impl TableState {
                 }
             },
             "auction": f.calls.iter().map(|c| c.to_pbn()).collect::<Vec<_>>(),
+            // Index-aligned with `auction`: a bot's {alert, explanation} for
+            // its call, null for calls nobody explained (humans' calls).
+            "auction_notes": self.auction_notes(&f.calls).iter()
+                .map(|n| n.as_ref().map_or(Value::Null, BidNote::to_json))
+                .collect::<Vec<_>>(),
             "contract": f.contract.as_ref().map(|c| json!({
                 "text": c.to_pbn(),
                 "declarer": c.declarer.to_char().to_string(),
@@ -690,6 +735,41 @@ mod tests {
         assert_eq!(t.fold().calls, vec![call("1S"), call("2H")]);
 
         assert!(t.undo_to(5).is_err());
+    }
+
+    #[test]
+    fn bot_notes_align_with_the_auction_and_undo_prunes_them() {
+        let note = |c: &str, text: &str| BidNote {
+            call: call(c),
+            alert: text.contains("artificial"),
+            explanation: text.to_string(),
+        };
+        let mut t = setup();
+        apply_calls(&mut t, &[(North, "1S"), (East, "Pass"), (South, "2C")]);
+        t.set_note(0, note("1S", "5+ spades"));
+        t.set_note(2, note("2C", "artificial, game forcing"));
+
+        let snap = t.snapshot(false);
+        assert_eq!(
+            snap["auction_notes"],
+            json!([
+                { "alert": false, "explanation": "5+ spades" },
+                null,
+                { "alert": true, "explanation": "artificial, game forcing" },
+            ])
+        );
+
+        // Undo past South's 2C drops its note; a different call there
+        // carries none.
+        t.undo_to(2).unwrap();
+        apply_calls(&mut t, &[(South, "2S")]);
+        let notes = t.auction_notes(&t.fold().calls);
+        assert_eq!(notes.len(), 3);
+        assert_eq!(
+            notes[0].as_ref().map(|n| n.explanation.as_str()),
+            Some("5+ spades")
+        );
+        assert!(notes[1].is_none() && notes[2].is_none());
     }
 
     #[test]
