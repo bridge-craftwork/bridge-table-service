@@ -1,0 +1,375 @@
+//! The stage: what the teacher is presenting, mirrored to everyone in a session.
+//!
+//! lesson-stage on the teacher's iPad (or the browser presenter page) is the
+//! presenter. It joins a session with a short pairing code the console shows,
+//! uploads each PDF or picture once (by content hash), then sends the page it
+//! is on and every Pencil stroke as data. Every connection in the session —
+//! students and teachers — receives a snapshot on join and the changes after.
+//! No video: students' pages redraw the page and the ink themselves.
+//!
+//! Protocol: docs/stage-protocol.md.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::{broadcast, Mutex};
+
+/// How long a pairing code stays valid.
+pub const CODE_TTL: Duration = Duration::from_secs(12 * 3600);
+/// Largest PDF / picture accepted.
+pub const MAX_BLOB: usize = 40 * 1024 * 1024;
+/// Most strokes kept per page (a runaway sender can't grow memory without bound).
+pub const MAX_STROKES_PER_PAGE: usize = 4000;
+/// Most points in one stroke.
+pub const MAX_POINTS: usize = 5000;
+
+/// The document on stage: a PDF, or a picture (a web-page snapshot).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Doc {
+    pub hash: String,
+    pub kind: String, // "pdf" | "image"
+    pub name: String,
+    pub pages: u32,
+}
+
+#[derive(Default)]
+pub struct StageState {
+    pub doc: Option<Doc>,
+    pub page: u32,
+    /// Strokes by (doc hash, page), in drawing order. Kept per document, so
+    /// going back to an earlier PDF in the same class shows its ink again.
+    pub strokes: HashMap<(String, u32), Vec<Value>>,
+    pub presenter_connected: bool,
+}
+
+pub struct StageRoom {
+    pub state: Mutex<StageState>,
+    pub tx: broadcast::Sender<String>,
+}
+
+impl StageRoom {
+    fn new() -> Self {
+        let (tx, _) = broadcast::channel(256);
+        StageRoom {
+            state: Mutex::new(StageState::default()),
+            tx,
+        }
+    }
+}
+
+pub struct Stage {
+    rooms: Mutex<HashMap<String, Arc<StageRoom>>>,
+    codes: Mutex<HashMap<String, (String, Instant)>>,
+    pub blob_dir: PathBuf,
+}
+
+impl Stage {
+    pub fn new(blob_dir: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&blob_dir);
+        Stage {
+            rooms: Mutex::new(HashMap::new()),
+            codes: Mutex::new(HashMap::new()),
+            blob_dir,
+        }
+    }
+
+    /// The stage for a session (created on first use).
+    pub async fn room(&self, session_id: &str) -> Arc<StageRoom> {
+        let mut rooms = self.rooms.lock().await;
+        rooms
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(StageRoom::new()))
+            .clone()
+    }
+
+    /// The stage for a session only if something has been put on it.
+    pub async fn existing(&self, session_id: &str) -> Option<Arc<StageRoom>> {
+        self.rooms.lock().await.get(session_id).cloned()
+    }
+
+    /// A fresh six-digit pairing code for a session (replaces any earlier one).
+    pub async fn pair(&self, session_id: &str) -> String {
+        let mut codes = self.codes.lock().await;
+        codes.retain(|_, (sid, at)| sid != session_id && at.elapsed() < CODE_TTL);
+        loop {
+            let n: u32 = rand::random::<u32>() % 1_000_000;
+            let code = format!("{n:06}");
+            if !codes.contains_key(&code) {
+                codes.insert(code.clone(), (session_id.to_string(), Instant::now()));
+                return code;
+            }
+        }
+    }
+
+    /// The session a pairing code belongs to, if it is current.
+    pub async fn session_for(&self, code: &str) -> Option<String> {
+        let codes = self.codes.lock().await;
+        codes
+            .get(code.trim())
+            .filter(|(_, at)| at.elapsed() < CODE_TTL)
+            .map(|(sid, _)| sid.clone())
+    }
+
+    /// Store a blob by content hash; returns the hash (hex sha256).
+    pub fn put_blob(&self, bytes: &[u8]) -> std::io::Result<String> {
+        let hash = hex(&Sha256::digest(bytes));
+        let path = self.blob_dir.join(&hash);
+        if !path.exists() {
+            std::fs::write(&path, bytes)?;
+        }
+        Ok(hash)
+    }
+
+    pub fn blob_path(&self, hash: &str) -> Option<PathBuf> {
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let p = self.blob_dir.join(hash);
+        p.exists().then_some(p)
+    }
+
+    pub async fn end_session(&self, session_id: &str) {
+        self.rooms.lock().await.remove(session_id);
+        self.codes
+            .lock()
+            .await
+            .retain(|_, (sid, _)| sid != session_id);
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The full stage, for a connection that has just joined (or after a new document).
+pub fn snapshot(s: &StageState) -> String {
+    let doc = s.doc.as_ref();
+    let strokes: Value = match doc {
+        Some(d) => {
+            let mut by_page = serde_json::Map::new();
+            for ((h, p), list) in &s.strokes {
+                if h == &d.hash && !list.is_empty() {
+                    by_page.insert(p.to_string(), Value::Array(list.clone()));
+                }
+            }
+            Value::Object(by_page)
+        }
+        None => json!({}),
+    };
+    json!({
+        "t": "stage",
+        "doc": doc.map(|d| json!({ "hash": d.hash, "kind": d.kind, "name": d.name, "pages": d.pages })),
+        "page": s.page,
+        "strokes": strokes,
+        "presenter": s.presenter_connected,
+    })
+    .to_string()
+}
+
+/// Validate a stroke from the presenter: id, tool, colour, width, and points in 0..1 page units.
+pub fn clean_stroke(v: &Value) -> Result<Value, &'static str> {
+    let id = v["id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+        .ok_or("stroke.id")?;
+    let tool = match v["tool"].as_str().unwrap_or("pen") {
+        t @ ("pen" | "highlighter" | "marker") => t,
+        _ => return Err("stroke.tool"),
+    };
+    let color = v["color"]
+        .as_str()
+        .filter(|c| c.len() <= 9 && c.starts_with('#'))
+        .unwrap_or("#d32f2f");
+    let width = v["width"]
+        .as_f64()
+        .filter(|w| *w > 0.0 && *w <= 0.2)
+        .ok_or("stroke.width")?;
+    let pts = v["points"].as_array().ok_or("stroke.points")?;
+    if pts.is_empty() || pts.len() > MAX_POINTS {
+        return Err("stroke.points");
+    }
+    let mut out = Vec::with_capacity(pts.len());
+    for p in pts {
+        let a = p.as_array().ok_or("stroke.points")?;
+        let x = a.first().and_then(Value::as_f64).ok_or("stroke.points")?;
+        let y = a.get(1).and_then(Value::as_f64).ok_or("stroke.points")?;
+        if !(-0.05..=1.05).contains(&x) || !(-0.05..=1.05).contains(&y) {
+            return Err("stroke.points");
+        }
+        // three decimals is ~0.6pt on a letter page: plenty, and half the bytes
+        out.push(json!([
+            (x * 1000.0).round() / 1000.0,
+            (y * 1000.0).round() / 1000.0
+        ]));
+    }
+    Ok(json!({ "id": id, "tool": tool, "color": color, "width": width, "points": out }))
+}
+
+/// Apply one presenter message. Returns the frame to broadcast (or an error code).
+pub fn apply(s: &mut StageState, v: &Value) -> Result<String, &'static str> {
+    match v["t"].as_str().unwrap_or("") {
+        "stage_doc" => {
+            let d = &v["doc"];
+            let hash = d["hash"]
+                .as_str()
+                .filter(|h| h.len() == 64)
+                .ok_or("doc.hash")?;
+            let kind = match d["kind"].as_str().unwrap_or("pdf") {
+                k @ ("pdf" | "image") => k,
+                _ => return Err("doc.kind"),
+            };
+            let pages = d["pages"]
+                .as_u64()
+                .filter(|p| *p >= 1 && *p <= 5000)
+                .ok_or("doc.pages")? as u32;
+            let name: String = d["name"].as_str().unwrap_or("").chars().take(120).collect();
+            s.doc = Some(Doc {
+                hash: hash.into(),
+                kind: kind.into(),
+                name,
+                pages,
+            });
+            s.page = v["page"]
+                .as_u64()
+                .map(|p| p as u32)
+                .unwrap_or(1)
+                .clamp(1, pages);
+            Ok(snapshot(s))
+        }
+        "stage_page" => {
+            let d = s.doc.as_ref().ok_or("no_doc")?;
+            let p = v["page"].as_u64().ok_or("page")? as u32;
+            s.page = p.clamp(1, d.pages);
+            Ok(json!({ "t": "stage_ev", "kind": "page", "page": s.page }).to_string())
+        }
+        "stage_stroke" => {
+            let d = s.doc.as_ref().ok_or("no_doc")?.clone();
+            let page = v["page"]
+                .as_u64()
+                .map(|p| p as u32)
+                .unwrap_or(s.page)
+                .clamp(1, d.pages);
+            let stroke = clean_stroke(&v["stroke"])?;
+            let list = s.strokes.entry((d.hash.clone(), page)).or_default();
+            if list.len() >= MAX_STROKES_PER_PAGE {
+                return Err("too_many_strokes");
+            }
+            list.push(stroke.clone());
+            Ok(
+                json!({ "t": "stage_ev", "kind": "stroke", "page": page, "stroke": stroke })
+                    .to_string(),
+            )
+        }
+        "stage_erase" => {
+            let d = s.doc.as_ref().ok_or("no_doc")?.clone();
+            let page = v["page"].as_u64().map(|p| p as u32).unwrap_or(s.page);
+            let ids: Vec<String> = v["ids"]
+                .as_array()
+                .ok_or("ids")?
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect();
+            if let Some(list) = s.strokes.get_mut(&(d.hash.clone(), page)) {
+                list.retain(|st| !ids.iter().any(|i| st["id"].as_str() == Some(i)));
+            }
+            Ok(json!({ "t": "stage_ev", "kind": "erase", "page": page, "ids": ids }).to_string())
+        }
+        "stage_clear" => {
+            let d = s.doc.as_ref().ok_or("no_doc")?.clone();
+            let page = v["page"].as_u64().map(|p| p as u32).unwrap_or(s.page);
+            s.strokes.remove(&(d.hash.clone(), page));
+            Ok(json!({ "t": "stage_ev", "kind": "clear", "page": page }).to_string())
+        }
+        "stage_end" => {
+            s.doc = None;
+            s.page = 0;
+            Ok(snapshot(s))
+        }
+        _ => Err("unknown_stage_msg"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc_msg() -> Value {
+        json!({ "t": "stage_doc", "doc": { "hash": "a".repeat(64), "kind": "pdf", "name": "Lesson 3", "pages": 12 }, "page": 1 })
+    }
+
+    #[test]
+    fn a_document_then_strokes_then_a_snapshot() {
+        let mut s = StageState::default();
+        let snap: Value = serde_json::from_str(&apply(&mut s, &doc_msg()).unwrap()).unwrap();
+        assert_eq!(snap["doc"]["pages"], 12);
+        let st = json!({ "t": "stage_stroke", "page": 2, "stroke": { "id": "s1", "tool": "pen", "color": "#d32f2f", "width": 0.004, "points": [[0.1, 0.2], [0.30049, 0.4]] } });
+        let ev: Value = serde_json::from_str(&apply(&mut s, &st).unwrap()).unwrap();
+        assert_eq!(ev["kind"], "stroke");
+        assert_eq!(ev["stroke"]["points"][1][0], 0.3); // rounded to three places
+        let snap: Value = serde_json::from_str(&snapshot(&s)).unwrap();
+        assert_eq!(snap["strokes"]["2"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn erase_and_clear() {
+        let mut s = StageState::default();
+        apply(&mut s, &doc_msg()).unwrap();
+        for id in ["a", "b", "c"] {
+            apply(&mut s, &json!({ "t": "stage_stroke", "page": 1, "stroke": { "id": id, "width": 0.01, "points": [[0.5, 0.5]] } })).unwrap();
+        }
+        apply(
+            &mut s,
+            &json!({ "t": "stage_erase", "page": 1, "ids": ["b"] }),
+        )
+        .unwrap();
+        assert_eq!(s.strokes[&("a".repeat(64), 1)].len(), 2);
+        apply(&mut s, &json!({ "t": "stage_clear", "page": 1 })).unwrap();
+        assert!(!s.strokes.contains_key(&("a".repeat(64), 1)));
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        let mut s = StageState::default();
+        assert_eq!(
+            apply(&mut s, &json!({ "t": "stage_page", "page": 3 })),
+            Err("no_doc")
+        );
+        apply(&mut s, &doc_msg()).unwrap();
+        let far = json!({ "t": "stage_stroke", "stroke": { "id": "x", "width": 0.01, "points": [[3.0, 0.5]] } });
+        assert_eq!(apply(&mut s, &far), Err("stroke.points"));
+        let fat = json!({ "t": "stage_stroke", "stroke": { "id": "x", "width": 0.9, "points": [[0.3, 0.5]] } });
+        assert_eq!(apply(&mut s, &fat), Err("stroke.width"));
+        let page: Value = serde_json::from_str(
+            &apply(&mut s, &json!({ "t": "stage_page", "page": 99 })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page["page"], 12); // clamped
+    }
+
+    #[tokio::test]
+    async fn pairing_codes() {
+        let dir = std::env::temp_dir().join(format!("stage-test-{}", std::process::id()));
+        let st = Stage::new(dir);
+        let c1 = st.pair("sess-1").await;
+        assert_eq!(c1.len(), 6);
+        assert_eq!(st.session_for(&c1).await.as_deref(), Some("sess-1"));
+        let c2 = st.pair("sess-1").await; // a new code replaces the old
+        assert!(st.session_for(&c1).await.is_none() || c1 == c2);
+        assert_eq!(st.session_for(&c2).await.as_deref(), Some("sess-1"));
+        assert!(st.session_for("000000x").await.is_none());
+    }
+
+    #[test]
+    fn blobs_by_hash() {
+        let dir = std::env::temp_dir().join(format!("stage-blob-{}", std::process::id()));
+        let st = Stage::new(dir);
+        let h = st.put_blob(b"%PDF-1.7 test").unwrap();
+        assert_eq!(h.len(), 64);
+        assert!(st.blob_path(&h).is_some());
+        assert!(st.blob_path("../etc/passwd").is_none());
+    }
+}

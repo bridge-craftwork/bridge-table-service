@@ -16,6 +16,7 @@ mod observability;
 mod rooms;
 mod routes;
 mod sessions;
+mod stage;
 mod table;
 
 pub struct AppState {
@@ -25,6 +26,7 @@ pub struct AppState {
     pub ticket_secret: String,
     pub db: sqlx::SqlitePool,
     pub rooms: rooms::Registry,
+    pub stage: stage::Stage,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -52,6 +54,7 @@ async fn main() -> Result<()> {
         ticket_secret: cfg.ticket_secret.clone(),
         db,
         rooms: rooms::Registry::new(),
+        stage: stage::Stage::new(std::path::PathBuf::from(&cfg.stage_dir)),
     });
 
     let app = Router::new()
@@ -60,6 +63,7 @@ async fn main() -> Result<()> {
         .merge(routes::dashboard::router())
         .merge(routes::admin::router())
         .merge(routes::ws::router())
+        .merge(routes::stage::router())
         .layer(middleware::from_fn(observability::metrics::track))
         .layer(TraceLayer::new_for_http())
         .with_state(state);

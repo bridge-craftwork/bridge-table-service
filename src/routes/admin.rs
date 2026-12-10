@@ -306,6 +306,8 @@ async fn delete_session(
         )
             .into_response();
     };
+    // The stage goes with the session (its pairing code stops working).
+    state.stage.end_session(&id).await;
     // Tell everyone at the tables; connections hang up on this event.
     for room in session.rooms_snapshot().await {
         room.broadcast(
