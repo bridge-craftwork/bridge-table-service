@@ -39,7 +39,7 @@ CORS allows the Bridge Classroom origins, `*.github.io` and local Vite.
 | `{"t":"stage_doc","doc":{"hash","kind":"pdf"\|"image","name","pages"},"page":1}` | put a document on stage (upload it first) |
 | `{"t":"stage_page","page":N}` | turn to page N (clamped to the document) |
 | `{"t":"stage_view","view":{"z":Z,"cx":X,"cy":Y}}` | zoom: Z in 1–8 (1 or `"view":null` = the whole page); X, Y = the page-relative point at the centre of the view, kept where the zoomed page still fills it. A page turn or a new document resets to the whole page. Send it throttled while pinching (~20 a second). |
-| `{"t":"stage_stroke","page":N,"stroke":{"id","tool":"pen"\|"highlighter"\|"marker","color":"#rrggbb","width":W,"points":[[x,y],…]}}` | one finished stroke |
+| `{"t":"stage_stroke","page":N,"stroke":{"id","tool":"pen"\|"highlighter"\|"marker","color":"#rrggbb","width":W,"points":[[x,y],…]}}` | one finished stroke; one with an id already on the page replaces it (so a reconnecting presenter can resend its ink) |
 | `{"t":"stage_erase","page":N,"ids":["…"]}` | remove strokes |
 | `{"t":"stage_clear","page":N}` | remove all ink on a page |
 | `{"t":"stage_end"}` | take the stage down (the console can send this too) |

@@ -290,10 +290,16 @@ pub fn apply(s: &mut StageState, v: &Value) -> Result<String, &'static str> {
                 .clamp(1, d.pages);
             let stroke = clean_stroke(&v["stroke"])?;
             let list = s.strokes.entry((d.hash.clone(), page)).or_default();
-            if list.len() >= MAX_STROKES_PER_PAGE {
-                return Err("too_many_strokes");
+            // A stroke whose id is already on the page replaces it, so a
+            // presenter that reconnects can resend its ink without doubling it.
+            if let Some(existing) = list.iter_mut().find(|st| st["id"] == stroke["id"]) {
+                *existing = stroke.clone();
+            } else {
+                if list.len() >= MAX_STROKES_PER_PAGE {
+                    return Err("too_many_strokes");
+                }
+                list.push(stroke.clone());
             }
-            list.push(stroke.clone());
             Ok(
                 json!({ "t": "stage_ev", "kind": "stroke", "page": page, "stroke": stroke })
                     .to_string(),
@@ -384,6 +390,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(page["page"], 12); // clamped
+    }
+
+    #[test]
+    fn a_resent_stroke_replaces_its_earlier_copy() {
+        let mut s = StageState::default();
+        apply(&mut s, &doc_msg()).unwrap();
+        let st = |x: f64| json!({ "t": "stage_stroke", "page": 1, "stroke": { "id": "k1", "width": 0.004, "points": [[x, 0.5]] } });
+        apply(&mut s, &st(0.1)).unwrap();
+        apply(&mut s, &st(0.2)).unwrap();
+        let list = &s.strokes[&("a".repeat(64), 1)];
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["points"][0][0], 0.2);
     }
 
     #[test]
