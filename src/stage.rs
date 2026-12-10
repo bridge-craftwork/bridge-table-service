@@ -44,6 +44,9 @@ pub struct StageState {
     /// going back to an earlier PDF in the same class shows its ink again.
     pub strokes: HashMap<(String, u32), Vec<Value>>,
     pub presenter_connected: bool,
+    /// The presenter's zoom: `{"z":zoom,"cx":x,"cy":y}` (page-relative centre),
+    /// or None for the whole page. Turning the page or a new document resets it.
+    pub view: Option<Value>,
 }
 
 pub struct StageRoom {
@@ -166,6 +169,7 @@ pub fn snapshot(s: &StageState) -> String {
         "page": s.page,
         "strokes": strokes,
         "presenter": s.presenter_connected,
+        "view": s.view,
     })
     .to_string()
 }
@@ -210,6 +214,26 @@ pub fn clean_stroke(v: &Value) -> Result<Value, &'static str> {
 }
 
 /// Apply one presenter message. Returns the frame to broadcast (or an error code).
+/// The furthest the presenter can zoom in.
+pub const MAX_ZOOM: f64 = 8.0;
+
+/// Check a zoom: `z` within 1..=MAX_ZOOM, the centre kept where the zoomed
+/// page still covers the view. None means the whole page (z ≈ 1).
+pub fn clean_view(v: &Value) -> Result<Option<Value>, &'static str> {
+    let z = v["z"].as_f64().filter(|z| z.is_finite()).ok_or("view.z")?;
+    let z = z.clamp(1.0, MAX_ZOOM);
+    if z < 1.001 {
+        return Ok(None);
+    }
+    let half = 0.5 / z;
+    let r = |x: f64| (x * 10000.0).round() / 10000.0;
+    let c = |key: &'static str| -> Result<f64, &'static str> {
+        let x = v[key].as_f64().filter(|x| x.is_finite()).ok_or(key)?;
+        Ok(r(x.clamp(half, 1.0 - half)))
+    };
+    Ok(Some(json!({ "z": r(z), "cx": c("cx")?, "cy": c("cy")? })))
+}
+
 pub fn apply(s: &mut StageState, v: &Value) -> Result<String, &'static str> {
     match v["t"].as_str().unwrap_or("") {
         "stage_doc" => {
@@ -238,13 +262,24 @@ pub fn apply(s: &mut StageState, v: &Value) -> Result<String, &'static str> {
                 .map(|p| p as u32)
                 .unwrap_or(1)
                 .clamp(1, pages);
+            s.view = None;
             Ok(snapshot(s))
         }
         "stage_page" => {
             let d = s.doc.as_ref().ok_or("no_doc")?;
             let p = v["page"].as_u64().ok_or("page")? as u32;
             s.page = p.clamp(1, d.pages);
+            s.view = None;
             Ok(json!({ "t": "stage_ev", "kind": "page", "page": s.page }).to_string())
+        }
+        "stage_view" => {
+            s.doc.as_ref().ok_or("no_doc")?;
+            s.view = if v["view"].is_null() {
+                None
+            } else {
+                clean_view(&v["view"])?
+            };
+            Ok(json!({ "t": "stage_ev", "kind": "view", "view": s.view }).to_string())
         }
         "stage_stroke" => {
             let d = s.doc.as_ref().ok_or("no_doc")?.clone();
@@ -287,6 +322,7 @@ pub fn apply(s: &mut StageState, v: &Value) -> Result<String, &'static str> {
         "stage_end" => {
             s.doc = None;
             s.page = 0;
+            s.view = None;
             Ok(snapshot(s))
         }
         _ => Err("unknown_stage_msg"),
@@ -348,6 +384,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(page["page"], 12); // clamped
+    }
+
+    #[test]
+    fn zoom_is_checked_and_reset_by_a_page_turn() {
+        let mut s = StageState::default();
+        assert_eq!(
+            apply(
+                &mut s,
+                &json!({ "t": "stage_view", "view": { "z": 2, "cx": 0.5, "cy": 0.5 } })
+            ),
+            Err("no_doc")
+        );
+        apply(&mut s, &doc_msg()).unwrap();
+        let ev: Value = serde_json::from_str(
+            &apply(
+                &mut s,
+                &json!({ "t": "stage_view", "view": { "z": 20, "cx": 0.0, "cy": 0.71234567 } }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        // zoom capped at 8; the centre kept where the page still fills the view
+        assert_eq!(ev["view"], json!({ "z": 8.0, "cx": 0.0625, "cy": 0.7123 }));
+        let snap: Value = serde_json::from_str(&snapshot(&s)).unwrap();
+        assert_eq!(snap["view"]["z"], 8.0);
+        apply(&mut s, &json!({ "t": "stage_page", "page": 2 })).unwrap();
+        assert!(s.view.is_none());
+        // z of 1 (or null) is the whole page
+        apply(
+            &mut s,
+            &json!({ "t": "stage_view", "view": { "z": 1, "cx": 0.3, "cy": 0.3 } }),
+        )
+        .unwrap();
+        assert!(s.view.is_none());
+        assert_eq!(
+            apply(
+                &mut s,
+                &json!({ "t": "stage_view", "view": { "z": "big" } })
+            ),
+            Err("view.z")
+        );
     }
 
     #[tokio::test]
