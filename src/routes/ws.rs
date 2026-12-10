@@ -43,7 +43,11 @@
 //!                    {"t":"pause_bots","on":bool}
 //!   server → client: {"t":"welcome"…} then {"t":"snapshot"…} on join,
 //!                    after any undo/board change, and after the opening
-//!                    lead; {"t":"event"…} per action; {"t":"lobby"…}
+//!                    lead; {"t":"event"…} per action (a bot's bid_made
+//!                    carries "by_bot":true,"via":"rusty"|…, and Rusty's
+//!                    "alert" and "explanation"; the snapshot's
+//!                    "auction_notes" keeps them, index-aligned with
+//!                    "auction", null where no bot explained); {"t":"lobby"…}
 //!                    (teachers, on join and on any session change);
 //!                    {"t":"error"…}; {"t":"ping"}
 //!

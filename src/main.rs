@@ -38,11 +38,14 @@ async fn main() -> Result<()> {
 
     observability::logging::init(&cfg.log_level, &cfg.log_format);
     observability::metrics::init();
-    bots::init(
-        &cfg.ben_url,
-        &cfg.bba_url,
-        std::time::Duration::from_millis(cfg.bot_timeout_ms),
-    );
+    bots::init(bots::BotConfig {
+        ben_url: &cfg.ben_url,
+        bba_url: &cfg.bba_url,
+        rusty_url: &cfg.rusty_url,
+        rusty_card: &cfg.rusty_card,
+        bid_bot: cfg.bid_bot,
+        ben_timeout: std::time::Duration::from_millis(cfg.bot_timeout_ms),
+    })?;
     dealer::init(&cfg.dealer_url, cfg.dealer_token.clone());
 
     let db = db::open(&cfg.database_path).await?;
