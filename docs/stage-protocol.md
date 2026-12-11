@@ -62,6 +62,17 @@ class shows its ink again.
 - Changes: `{"t":"stage_ev","kind":"page"|"stroke"|"erase"|"clear","page":N,…}`; a zoom is `{"t":"stage_ev","kind":"view","view":{…}|null}` (the snapshot carries `"view"` too). Viewers show the presenter's region, shaped like it (a landscape presenter gives a landscape view), so every screen shows what the presenter sees. The service fills in `z` (= 1/w) and `w`/`h` on every view it forwards.
   with `stroke` or `ids` as sent.
 - `{"t":"stage_ev","kind":"presenter","connected":bool}` when the presenter joins or leaves.
+- `{"t":"stage_ev","kind":"focus","focus":"present"|"tables"}` when the class is
+  sent to the stage or back to their tables (the snapshot carries `"focus"` too).
+
+## Console → service: where the class looks
+
+`{"t":"stage_focus","focus":"present"|"tables"}`, from the teacher console's
+Present | Tables switch, sends every student's page to the stage or back to
+their table. Students can still peek at the other one. A different document on
+stage turns it to `present`; the same document again (a presenter reconnecting)
+leaves it alone; `stage_end` turns it to `tables`. The stage itself stays up
+across the switch, so switching back carries on where it was.
 
 A viewer that falls behind gets a fresh `stage` snapshot instead of the missed
 changes.
