@@ -44,9 +44,39 @@ pub struct StageState {
     /// going back to an earlier PDF in the same class shows its ink again.
     pub strokes: HashMap<(String, u32), Vec<Value>>,
     pub presenter_connected: bool,
+    /// Presenters connected now (the iPad and the console's own presenter can
+    /// both be): one leaving mustn't mark the stage presenter-less.
+    pub presenters: u32,
     /// The presenter's zoom: `{"z":zoom,"cx":x,"cy":y}` (page-relative centre),
     /// or None for the whole page. Turning the page or a new document resets it.
     pub view: Option<Value>,
+    /// What the class is looking at: the stage (true) or their tables. The
+    /// console's Present | Tables switch sets it; a new document turns it to
+    /// the stage and taking the stage down turns it back. Students can still
+    /// peek at the other one; this is where everyone is sent.
+    pub present: bool,
+}
+
+/// The console's Present | Tables switch: `{"t":"stage_focus","focus":"present"|"tables"}`.
+pub fn set_focus(s: &mut StageState, v: &Value) -> Result<String, &'static str> {
+    s.present = match v["focus"].as_str() {
+        Some("present") => true,
+        Some("tables") => false,
+        _ => return Err("focus"),
+    };
+    Ok(focus_event(s))
+}
+
+fn focus_name(s: &StageState) -> &'static str {
+    if s.present {
+        "present"
+    } else {
+        "tables"
+    }
+}
+
+pub fn focus_event(s: &StageState) -> String {
+    json!({ "t": "stage_ev", "kind": "focus", "focus": focus_name(s) }).to_string()
 }
 
 pub struct StageRoom {
@@ -170,6 +200,7 @@ pub fn snapshot(s: &StageState) -> String {
         "strokes": strokes,
         "presenter": s.presenter_connected,
         "view": s.view,
+        "focus": focus_name(s),
     })
     .to_string()
 }
@@ -281,6 +312,11 @@ pub fn apply(s: &mut StageState, v: &Value) -> Result<String, &'static str> {
                 .filter(|p| *p >= 1 && *p <= 5000)
                 .ok_or("doc.pages")? as u32;
             let name: String = d["name"].as_str().unwrap_or("").chars().take(120).collect();
+            // a different document brings the class to the stage; the same one
+            // again (a presenter reconnecting) leaves them where they are
+            if s.doc.as_ref().map(|d| d.hash.as_str()) != Some(hash) {
+                s.present = true;
+            }
             s.doc = Some(Doc {
                 hash: hash.into(),
                 kind: kind.into(),
@@ -359,6 +395,7 @@ pub fn apply(s: &mut StageState, v: &Value) -> Result<String, &'static str> {
             s.doc = None;
             s.page = 0;
             s.view = None;
+            s.present = false;
             Ok(snapshot(s))
         }
         _ => Err("unknown_stage_msg"),
@@ -384,6 +421,35 @@ mod tests {
         assert_eq!(ev["stroke"]["points"][1][0], 0.3); // rounded to four places
         let snap: Value = serde_json::from_str(&snapshot(&s)).unwrap();
         assert_eq!(snap["strokes"]["2"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn focus_follows_the_switch_a_new_document_and_the_end() {
+        let mut s = StageState::default();
+        let snap: Value = serde_json::from_str(&snapshot(&s)).unwrap();
+        assert_eq!(snap["focus"], "tables");
+        apply(&mut s, &doc_msg()).unwrap();
+        assert!(s.present, "a new document brings the class to the stage");
+        let ev: Value = serde_json::from_str(
+            &set_focus(&mut s, &json!({ "t": "stage_focus", "focus": "tables" })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (ev["kind"].as_str(), ev["focus"].as_str()),
+            (Some("focus"), Some("tables"))
+        );
+        apply(&mut s, &doc_msg()).unwrap();
+        assert!(
+            !s.present,
+            "the same document again (a reconnect) leaves the class at their tables"
+        );
+        let snap: Value = serde_json::from_str(&snapshot(&s)).unwrap();
+        assert_eq!(snap["focus"], "tables");
+        set_focus(&mut s, &json!({ "focus": "present" })).unwrap();
+        assert!(s.present);
+        assert_eq!(set_focus(&mut s, &json!({ "focus": "zoom" })), Err("focus"));
+        apply(&mut s, &json!({ "t": "stage_end" })).unwrap();
+        assert!(!s.present);
     }
 
     #[test]

@@ -675,6 +675,20 @@ async fn handle_teacher(
                             let _ = stage.tx.send(frame);
                         }
                     }
+                    // The Present | Tables switch: where the whole class looks.
+                    Some("stage_focus") => {
+                        let mut st = stage.state.lock().await;
+                        match crate::stage::set_focus(&mut st, &v) {
+                            Ok(frame) => {
+                                drop(st);
+                                let _ = stage.tx.send(frame);
+                            }
+                            Err(code) => {
+                                drop(st);
+                                let _ = tx.send(Message::Text(err_msg(code, "stage_focus.focus must be present or tables"))).await;
+                            }
+                        }
+                    }
                     Some("kibitz") => {
                         let Some(table_id) = v["table"].as_str() else {
                             let _ = tx.send(Message::Text(err_msg("bad_table", "kibitz.table missing"))).await;
@@ -761,6 +775,7 @@ async fn handle_presenter(mut socket: WebSocket, state: SharedState, code: Strin
     let stage = state.stage.room(&session_id).await;
     let welcome = {
         let mut s = stage.state.lock().await;
+        s.presenters += 1;
         s.presenter_connected = true;
         json!({ "t": "stage_welcome", "session_id": session_id, "stage": serde_json::from_str::<Value>(&crate::stage::snapshot(&s)).unwrap_or(Value::Null) }).to_string()
     };
@@ -800,10 +815,15 @@ async fn handle_presenter(mut socket: WebSocket, state: SharedState, code: Strin
             }
         }
     }
-    stage.state.lock().await.presenter_connected = false;
+    let still = {
+        let mut s = stage.state.lock().await;
+        s.presenters = s.presenters.saturating_sub(1);
+        s.presenter_connected = s.presenters > 0;
+        s.presenter_connected
+    };
     let _ = stage
         .tx
-        .send(json!({ "t": "stage_ev", "kind": "presenter", "connected": false }).to_string());
+        .send(json!({ "t": "stage_ev", "kind": "presenter", "connected": still }).to_string());
     tracing::info!(event = "stage_presenter_left", session = %session_id, "");
 }
 
