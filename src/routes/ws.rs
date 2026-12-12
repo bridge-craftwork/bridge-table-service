@@ -287,7 +287,7 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
     let mut stage_events = stage.tx.subscribe();
     let stage_snap = {
         let s = stage.state.lock().await;
-        s.doc.is_some().then(|| crate::stage::snapshot(&s))
+        crate::stage::worth_sending(&s).then(|| crate::stage::snapshot(&s))
     };
     let (mut tx, mut rx) = socket.split();
     if tx.send(Message::Text(welcome)).await.is_err()
@@ -584,7 +584,7 @@ async fn handle_teacher(
 
     let stage_snap = {
         let s = stage.state.lock().await;
-        s.doc.is_some().then(|| crate::stage::snapshot(&s))
+        crate::stage::worth_sending(&s).then(|| crate::stage::snapshot(&s))
     };
     let (mut tx, mut rx) = socket.split();
     if tx.send(Message::Text(welcome)).await.is_err()
@@ -675,7 +675,7 @@ async fn handle_teacher(
                             let _ = stage.tx.send(frame);
                         }
                     }
-                    // The Present | Tables switch: where the whole class looks.
+                    // The Present | Screen | Tables switch: where the whole class looks.
                     Some("stage_focus") => {
                         let mut st = stage.state.lock().await;
                         match crate::stage::set_focus(&mut st, &v) {
@@ -685,7 +685,23 @@ async fn handle_teacher(
                             }
                             Err(code) => {
                                 drop(st);
-                                let _ = tx.send(Message::Text(err_msg(code, "stage_focus.focus must be present or tables"))).await;
+                                let _ = tx.send(Message::Text(err_msg(code, "stage_focus.focus must be present, screen or tables"))).await;
+                            }
+                        }
+                    }
+                    // The class video on or off (Zoom session name + participant token).
+                    Some("stage_video") => {
+                        let mut st = stage.state.lock().await;
+                        match crate::stage::set_video(&mut st, &v) {
+                            Ok(frames) => {
+                                drop(st);
+                                for f in frames {
+                                    let _ = stage.tx.send(f);
+                                }
+                            }
+                            Err(code) => {
+                                drop(st);
+                                let _ = tx.send(Message::Text(err_msg(code, "stage_video.video must be {session, token} or null"))).await;
                             }
                         }
                     }

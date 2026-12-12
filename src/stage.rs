@@ -7,6 +7,12 @@
 //! students and teachers — receives a snapshot on join and the changes after.
 //! No video: students' pages redraw the page and the ink themselves.
 //!
+//! The class video (Zoom Video SDK, run in each browser) rides along: the
+//! console posts the session name and a participant token, and every
+//! connection gets them in the snapshot, so students join the teacher's video
+//! without a Zoom account. The teacher's shared window is the third place the
+//! class can be sent (Present | Screen | Tables).
+//!
 //! Protocol: docs/stage-protocol.md.
 
 use std::collections::HashMap;
@@ -50,29 +56,80 @@ pub struct StageState {
     /// The presenter's zoom: `{"z":zoom,"cx":x,"cy":y}` (page-relative centre),
     /// or None for the whole page. Turning the page or a new document resets it.
     pub view: Option<Value>,
-    /// What the class is looking at: the stage (true) or their tables. The
-    /// console's Present | Tables switch sets it; a new document turns it to
-    /// the stage and taking the stage down turns it back. Students can still
-    /// peek at the other one; this is where everyone is sent.
-    pub present: bool,
+    /// What the class is looking at. The console's Present | Screen | Tables
+    /// switch sets it; a new document turns it to the stage and taking the
+    /// stage down turns it back. Students can still peek at the others; this
+    /// is where everyone is sent.
+    pub focus: Focus,
+    /// The class video: `{"session": Zoom session name, "token": participant
+    /// token}`, or None while the teacher's video is off.
+    pub video: Option<Value>,
 }
 
-/// The console's Present | Tables switch: `{"t":"stage_focus","focus":"present"|"tables"}`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Focus {
+    #[default]
+    Tables,
+    /// The stage (lesson-stage or the console's presenter).
+    Present,
+    /// The teacher's shared window, through the class video.
+    Screen,
+}
+
+/// The console's switch: `{"t":"stage_focus","focus":"present"|"screen"|"tables"}`.
 pub fn set_focus(s: &mut StageState, v: &Value) -> Result<String, &'static str> {
-    s.present = match v["focus"].as_str() {
-        Some("present") => true,
-        Some("tables") => false,
+    s.focus = match v["focus"].as_str() {
+        Some("present") => Focus::Present,
+        Some("screen") => Focus::Screen,
+        Some("tables") => Focus::Tables,
         _ => return Err("focus"),
     };
     Ok(focus_event(s))
 }
 
 fn focus_name(s: &StageState) -> &'static str {
-    if s.present {
-        "present"
-    } else {
-        "tables"
+    match s.focus {
+        Focus::Tables => "tables",
+        Focus::Present => "present",
+        Focus::Screen => "screen",
     }
+}
+
+/// The console turns the class video on or off:
+/// `{"t":"stage_video","video":{"session":"…","token":"…"}}`, or `"video":null`.
+/// Turning it off while the class is on the shared screen sends them back to
+/// their tables. Returns the frames to broadcast.
+pub fn set_video(s: &mut StageState, v: &Value) -> Result<Vec<String>, &'static str> {
+    let video = match &v["video"] {
+        Value::Null => None,
+        o => {
+            let session = o["session"]
+                .as_str()
+                .filter(|x| !x.is_empty() && x.len() <= 200)
+                .ok_or("video.session")?;
+            let token = o["token"]
+                .as_str()
+                .filter(|x| !x.is_empty() && x.len() <= 4096)
+                .ok_or("video.token")?;
+            Some(json!({ "session": session, "token": token }))
+        }
+    };
+    let mut frames = Vec::new();
+    if video.is_none() && s.focus == Focus::Screen {
+        s.focus = Focus::Tables;
+        frames.push(focus_event(s));
+    }
+    s.video = video;
+    frames.insert(
+        0,
+        json!({ "t": "stage_ev", "kind": "video", "video": s.video }).to_string(),
+    );
+    Ok(frames)
+}
+
+/// Whether a joining connection needs the snapshot (anything beyond an empty stage).
+pub fn worth_sending(s: &StageState) -> bool {
+    s.doc.is_some() || s.video.is_some() || s.focus != Focus::Tables
 }
 
 pub fn focus_event(s: &StageState) -> String {
@@ -201,6 +258,7 @@ pub fn snapshot(s: &StageState) -> String {
         "presenter": s.presenter_connected,
         "view": s.view,
         "focus": focus_name(s),
+        "video": s.video,
     })
     .to_string()
 }
@@ -315,7 +373,7 @@ pub fn apply(s: &mut StageState, v: &Value) -> Result<String, &'static str> {
             // a different document brings the class to the stage; the same one
             // again (a presenter reconnecting) leaves them where they are
             if s.doc.as_ref().map(|d| d.hash.as_str()) != Some(hash) {
-                s.present = true;
+                s.focus = Focus::Present;
             }
             s.doc = Some(Doc {
                 hash: hash.into(),
@@ -395,7 +453,9 @@ pub fn apply(s: &mut StageState, v: &Value) -> Result<String, &'static str> {
             s.doc = None;
             s.page = 0;
             s.view = None;
-            s.present = false;
+            if s.focus == Focus::Present {
+                s.focus = Focus::Tables;
+            }
             Ok(snapshot(s))
         }
         _ => Err("unknown_stage_msg"),
@@ -429,7 +489,11 @@ mod tests {
         let snap: Value = serde_json::from_str(&snapshot(&s)).unwrap();
         assert_eq!(snap["focus"], "tables");
         apply(&mut s, &doc_msg()).unwrap();
-        assert!(s.present, "a new document brings the class to the stage");
+        assert_eq!(
+            s.focus,
+            Focus::Present,
+            "a new document brings the class to the stage"
+        );
         let ev: Value = serde_json::from_str(
             &set_focus(&mut s, &json!({ "t": "stage_focus", "focus": "tables" })).unwrap(),
         )
@@ -439,17 +503,57 @@ mod tests {
             (Some("focus"), Some("tables"))
         );
         apply(&mut s, &doc_msg()).unwrap();
-        assert!(
-            !s.present,
+        assert_eq!(
+            s.focus,
+            Focus::Tables,
             "the same document again (a reconnect) leaves the class at their tables"
         );
         let snap: Value = serde_json::from_str(&snapshot(&s)).unwrap();
         assert_eq!(snap["focus"], "tables");
         set_focus(&mut s, &json!({ "focus": "present" })).unwrap();
-        assert!(s.present);
+        assert_eq!(s.focus, Focus::Present);
         assert_eq!(set_focus(&mut s, &json!({ "focus": "zoom" })), Err("focus"));
         apply(&mut s, &json!({ "t": "stage_end" })).unwrap();
-        assert!(!s.present);
+        assert_eq!(s.focus, Focus::Tables);
+    }
+
+    #[test]
+    fn the_class_video_and_the_shared_screen() {
+        let mut s = StageState::default();
+        assert!(!worth_sending(&s));
+        let on =
+            json!({ "t": "stage_video", "video": { "session": "sess-1", "token": "abc.def.ghi" } });
+        let frames = set_video(&mut s, &on).unwrap();
+        assert_eq!(frames.len(), 1);
+        let ev: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(
+            (ev["kind"].as_str(), ev["video"]["session"].as_str()),
+            (Some("video"), Some("sess-1"))
+        );
+        assert!(worth_sending(&s), "a student joining now needs the video");
+        let snap: Value = serde_json::from_str(&snapshot(&s)).unwrap();
+        assert_eq!(snap["video"]["token"], "abc.def.ghi");
+
+        set_focus(&mut s, &json!({ "focus": "screen" })).unwrap();
+        // the stage coming down doesn't move a class that is watching the screen
+        apply(&mut s, &json!({ "t": "stage_end" })).unwrap();
+        assert_eq!(s.focus, Focus::Screen);
+        // the video going off does: the class goes back to their tables
+        let frames = set_video(&mut s, &json!({ "video": null })).unwrap();
+        assert_eq!(frames.len(), 2);
+        let focus: Value = serde_json::from_str(&frames[1]).unwrap();
+        assert_eq!(focus["focus"], "tables");
+        assert_eq!(s.video, None);
+        assert!(!worth_sending(&s));
+
+        assert_eq!(
+            set_video(&mut s, &json!({ "video": { "session": "", "token": "x" } })),
+            Err("video.session")
+        );
+        assert_eq!(
+            set_video(&mut s, &json!({ "video": { "session": "s" } })),
+            Err("video.token")
+        );
     }
 
     #[test]
