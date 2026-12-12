@@ -57,22 +57,36 @@ class shows its ink again.
 
 ## Service → everyone in the session
 
-- On join (if something is on stage) and after every `stage_doc` / `stage_end`:
-  `{"t":"stage","doc":{…}|null,"page":N,"strokes":{"<page>":[stroke,…]},"presenter":true|false}`
+- On join (if something is on stage, the class video is on, or the class isn't at their tables) and after every `stage_doc` / `stage_end`:
+  `{"t":"stage","doc":{…}|null,"page":N,"strokes":{"<page>":[stroke,…]},"presenter":true|false,"focus":…,"video":{…}|null}`
 - Changes: `{"t":"stage_ev","kind":"page"|"stroke"|"erase"|"clear","page":N,…}`; a zoom is `{"t":"stage_ev","kind":"view","view":{…}|null}` (the snapshot carries `"view"` too). Viewers show the presenter's region, shaped like it (a landscape presenter gives a landscape view), so every screen shows what the presenter sees. The service fills in `z` (= 1/w) and `w`/`h` on every view it forwards.
   with `stroke` or `ids` as sent.
 - `{"t":"stage_ev","kind":"presenter","connected":bool}` when the presenter joins or leaves.
-- `{"t":"stage_ev","kind":"focus","focus":"present"|"tables"}` when the class is
-  sent to the stage or back to their tables (the snapshot carries `"focus"` too).
+- `{"t":"stage_ev","kind":"focus","focus":"present"|"screen"|"tables"}` when the class is
+  sent to the stage, the teacher's shared screen, or back to their tables (the
+  snapshot carries `"focus"` too).
+- `{"t":"stage_ev","kind":"video","video":{"session":"…","token":"…"}|null}` when
+  the teacher's class video goes on or off (the snapshot carries `"video"` too).
 
 ## Console → service: where the class looks
 
-`{"t":"stage_focus","focus":"present"|"tables"}`, from the teacher console's
-Present | Tables switch, sends every student's page to the stage or back to
-their table. Students can still peek at the other one. A different document on
+`{"t":"stage_focus","focus":"present"|"screen"|"tables"}`, from the teacher
+console's Present | Screen | Tables switch, sends every student's page to the
+stage, the teacher's shared window, or back to their table. Students can still
+peek at the others. A different document on
 stage turns it to `present`; the same document again (a presenter reconnecting)
-leaves it alone; `stage_end` turns it to `tables`. The stage itself stays up
+leaves it alone; `stage_end` turns `present` to `tables`. The stage itself stays up
 across the switch, so switching back carries on where it was.
+
+## Console → service: the class video
+
+`{"t":"stage_video","video":{"session":"…","token":"…"}}` when the teacher turns
+the class video on: the Zoom Video SDK session name and a participant token
+(role 0) that the teacher's browser got from the zoom-tokens Worker. Every
+connection gets it, so students join the video without a Zoom account or any
+sign-in; the video itself runs between each browser and Zoom.
+`{"t":"stage_video","video":null}` turns it off, and sends a class watching the
+screen back to their tables.
 
 A viewer that falls behind gets a fresh `stage` snapshot instead of the missed
 changes.
