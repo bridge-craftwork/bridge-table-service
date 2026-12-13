@@ -14,6 +14,10 @@
 //! It runs on a blocking thread with the room lock released, then the claim
 //! is applied only if nothing was played meanwhile.
 //!
+//! When the checker runs out of budget ("undecided"), the claim falls back
+//! to double dummy: accepted if best play on the actual layout gives the
+//! claimer's side the tricks. This is a classroom, so we can be generous.
+//!
 //! A teacher's claim (`ruling`) is a director's ruling and is never checked.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -123,7 +127,14 @@ pub async fn make_claim(room: &Arc<Room>, req: ClaimRequest) -> Result<(), Claim
     };
 
     if let Some(request) = solver_request {
-        let verdict = check_claim(request.to_string()).await?;
+        let mut verdict = check_claim(request.to_string()).await?;
+        if verdict == "undecided" {
+            // Too complex to prove in time. This is a classroom, not a
+            // tournament: accept the claim when double dummy says the
+            // claimer's side takes the tricks on the actual layout (often a
+            // student who just wants to end the hand and see the cards).
+            verdict = dd_fallback(&request).await;
+        }
         if verdict != "valid" {
             tracing::info!(event = "claim_rejected", room = %room.id, verdict = %verdict, "");
             return Err(refused("claim_rejected", rejection_message(&verdict)));
@@ -212,6 +223,47 @@ async fn check_claim(request: String) -> Result<String, ClaimRefused> {
     Ok(v["verdict"].as_str().unwrap_or("undecided").to_string())
 }
 
+/// When the claim checker runs out of budget: `valid` if double dummy (the
+/// actual layout, best play by everyone from here) gives the claimer's side
+/// at least the claimed total, `invalid` if it gives fewer, `undecided` if
+/// the solve itself fails. Same rule as the client (solverClient.js
+/// `validateClaimAt`).
+async fn dd_fallback(request: &Value) -> String {
+    let Some(total) = request["total_tricks"].as_u64() else {
+        return "undecided".into();
+    };
+    let from = request["plays"].as_array().map_or(0, |p| p.len());
+    let claimer_declares = same_side(request["claimer"].as_str(), request["declarer"].as_str());
+    let req = request.to_string();
+    let out = tokio::task::spawn_blocking(move || {
+        std::panic::catch_unwind(|| {
+            bridge_solver::json_api::PlayAnalyzer::new().dd_optimal_line(&req, from)
+        })
+    })
+    .await;
+    let Ok(Ok(Ok(json))) = out else {
+        tracing::warn!(event = "claim_dd_fallback_failed", "");
+        return "undecided".into();
+    };
+    let Some(decl) = serde_json::from_str::<Value>(&json)
+        .ok()
+        .and_then(|v| v["declaring_tricks"].as_u64())
+    else {
+        return "undecided".into();
+    };
+    let side = if claimer_declares { decl } else { 13 - decl };
+    tracing::info!(event = "claim_dd_fallback", dd = side, claimed = total, "");
+    if side >= total { "valid" } else { "invalid" }.into()
+}
+
+fn same_side(a: Option<&str>, b: Option<&str>) -> bool {
+    let ns = |s: &str| matches!(s, "N" | "S");
+    match (a, b) {
+        (Some(a), Some(b)) => ns(a) == ns(b),
+        _ => true,
+    }
+}
+
 /// The same wording the client shows (solverClient.js `claimRejectionMessage`).
 fn rejection_message(verdict: &str) -> &'static str {
     match verdict {
@@ -247,6 +299,22 @@ mod tests {
             check_claim(valid.to_string()).await.ok().as_deref(),
             Some("valid")
         );
+    }
+
+    // The README deal makes 10 tricks for North in spades double dummy.
+    #[tokio::test]
+    async fn the_dd_fallback_judges_by_the_actual_layout_for_either_side() {
+        let req = |claimer: &str, total: u64| {
+            json!({
+                "dealstr": "N:AKQT3.J6.KJ42.95 652.AK42.AQ87.T4 J74.QT95.T.AK863 98.873.9653.QJ72",
+                "trump": "S", "declarer": "N", "leader": "E", "plays": [],
+                "claimer": claimer, "total_tricks": total,
+            })
+        };
+        assert_eq!(dd_fallback(&req("N", 10)).await, "valid");
+        assert_eq!(dd_fallback(&req("S", 11)).await, "invalid");
+        assert_eq!(dd_fallback(&req("E", 3)).await, "valid");
+        assert_eq!(dd_fallback(&req("W", 4)).await, "invalid");
     }
 
     #[tokio::test]
