@@ -11,6 +11,7 @@ mod claims;
 mod config;
 mod db;
 mod dealer;
+mod display;
 mod engine;
 mod observability;
 mod rooms;

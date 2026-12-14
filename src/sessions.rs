@@ -366,6 +366,9 @@ pub struct Session {
     /// the unseated host); `assign_seat` place-by-token resolves here. Leaf
     /// lock — never held across a room lock.
     pub connections: Mutex<HashMap<String, ConnMeta>>,
+    /// The display relay (src/display.rs): GUI-only settings and messages the
+    /// service stores and passes on without reading. Leaf lock.
+    pub display: crate::display::Display,
 }
 
 /// Where an arriving connection ends up. Always bound to a room (a lobby member
@@ -440,6 +443,7 @@ impl Session {
                 next_arrival: AtomicUsize::new(0),
                 kibitzers: Mutex::new(HashMap::new()),
                 connections: Mutex::new(HashMap::new()),
+                display: crate::display::Display::default(),
             }
         })
     }
