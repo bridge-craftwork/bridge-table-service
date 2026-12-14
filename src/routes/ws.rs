@@ -31,7 +31,11 @@
 //!                        "plays_seen":K}  (teacher-directed claim, unchecked) |
 //!                    {"t":"kibitz","table":ID} |
 //!                    runtime deal source + lockstep board nav (§Phase 3.1):
-//!                    {"t":"load_boards","boards_pbn":"…","label":"…"} |
+//!                    {"t":"load_boards","boards_pbn":"…","label":"…",
+//!                        "mode"?:"bid-and-play|bid-only|play-only","lead"?:bool} |
+//!                    {"t":"set_board_mode","mode":"…","lead"?:bool}
+//!                        (play-only bids the file's auction where the board
+//!                        has one; lead plays the file's opening lead) |
 //!                    {"t":"goto_board","index":N} (1-based) |
 //!                    {"t":"next_board"} | {"t":"prev_board"} |
 //!                    dynamic tables + lobby (§Phase 3.2):
@@ -136,6 +140,7 @@ fn snapshot_msg(room_id: &str, inner: &crate::rooms::RoomInner, roster: &Value) 
             .table
             .snapshot(inner.board_mode == crate::rooms::BoardMode::BidOnly),
         "board_mode": inner.board_mode.as_str(),
+        "file_lead": inner.file_lead,
         "seats": inner.seats_json(),
         "pass_sides": inner.pass_sides_json(),
         "roster": roster,
@@ -1073,6 +1078,10 @@ async fn handle_teacher_msg(
             // choice, carried through the solo→served upgrade). Absent → keep
             // the session's current mode.
             let mode = v["mode"].as_str().and_then(crate::rooms::BoardMode::parse);
+            // Optional: play the file's opening lead (absent → unchanged).
+            if let Some(on) = v["lead"].as_bool() {
+                session.set_file_lead(on).await;
+            }
             match session.load_boards(boards, label, mode).await {
                 Ok(_) => None,
                 Err(e) => Some(err_msg("rejected", &e)),
@@ -1090,6 +1099,10 @@ async fn handle_teacher_msg(
                 ));
             };
             session.set_board_mode(mode).await;
+            // Optional: play the file's opening lead (absent → unchanged).
+            if let Some(on) = v["lead"].as_bool() {
+                session.set_file_lead(on).await;
+            }
             for room in session.rooms_snapshot().await {
                 room.broadcast_resync();
             }

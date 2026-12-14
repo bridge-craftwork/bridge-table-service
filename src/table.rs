@@ -92,6 +92,29 @@ impl PlayLine {
     /// from the full history each call, so it is undo-safe: a rewind past the
     /// divergence puts play back on-book. `played` is the chronological
     /// all-seats history.
+    /// The same line after the deal turns one seat clockwise (each seat's
+    /// cards now belong to the next seat).
+    pub fn rotated(&self) -> Self {
+        let mut by_seat: [Vec<Card>; 4] = Default::default();
+        for seat in Direction::ALL {
+            by_seat[seat.next().to_index()] = self.by_seat[seat.to_index()].clone();
+        }
+        Self { by_seat }
+    }
+
+    /// For the wire: each seat's scripted cards, in order (`{"N":["SA",…],…}`).
+    pub fn to_json(&self) -> Value {
+        let mut m = serde_json::Map::new();
+        for seat in Direction::ALL {
+            let cards: Vec<String> = self.by_seat[seat.to_index()]
+                .iter()
+                .map(|c| format!("{}{}", c.suit.to_char(), c.rank.to_char()))
+                .collect();
+            m.insert(seat.to_char().to_string(), json!(cards));
+        }
+        Value::Object(m)
+    }
+
     pub fn diverged(&self, played: &[(Direction, Card)]) -> bool {
         let mut counts = [0usize; 4];
         for (seat, card) in played {
@@ -117,6 +140,144 @@ pub struct BoardSetup {
     /// for random/BBA deals and after a seat rotation (the line's seats no
     /// longer match).
     pub play_line: Option<PlayLine>,
+    /// The auction the source file gives, complete and legal, for a board run
+    /// with "use the file's auction" (play-only; see bots.rs). `None` when the
+    /// file has none we can use.
+    pub script_auction: Option<ScriptAuction>,
+}
+
+/// A board's auction from its source file (Rick's opening-lead and third-hand
+/// lessons depend on a specific auction). Always complete and legal: the
+/// file's `[Auction]` as written; or, when it stops short (lesson auctions
+/// often end at the student's turn), padded with passes if that lands on the
+/// file's `[Contract]`; or, failing that, made up from `[Contract]` and
+/// `[Declarer]` (`synthetic`: show the contract, not these calls).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptAuction {
+    pub calls: Vec<Call>,
+    pub synthetic: bool,
+}
+
+/// A contract as a file gives it: level, strain, 0/1/2 for undoubled /
+/// doubled / redoubled, and declarer.
+type FileContract = (u8, bridge_types::Strain, u8, Direction);
+
+impl ScriptAuction {
+    pub fn from_board(b: &bridge_types::Board, dealer: Direction) -> Option<Self> {
+        let calls: Vec<Call> = b
+            .auction
+            .as_ref()
+            .map(|a| {
+                a.calls
+                    .iter()
+                    .map(|c| c.call.clone())
+                    .take_while(|c| *c != Call::Continue)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let want = file_contract(b);
+        if !calls.is_empty() && legal_sequence(dealer, &calls) {
+            if auction::is_complete(&calls) {
+                return Some(Self {
+                    calls,
+                    synthetic: false,
+                });
+            }
+            if let Some(want) = want {
+                let mut padded = calls.clone();
+                while !auction::is_complete(&padded) {
+                    padded.push(Call::Pass);
+                }
+                if outcome_is(dealer, &padded, want) {
+                    return Some(Self {
+                        calls: padded,
+                        synthetic: false,
+                    });
+                }
+            }
+        }
+        let calls = synthesize(dealer, want?);
+        Some(Self {
+            calls,
+            synthetic: true,
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "calls": self.calls.iter().map(|c| c.to_pbn()).collect::<Vec<_>>(),
+            "synthetic": self.synthetic,
+        })
+    }
+}
+
+fn legal_sequence(dealer: Direction, calls: &[Call]) -> bool {
+    (0..calls.len()).all(|i| {
+        !auction::is_complete(&calls[..i]) && auction::is_legal(dealer, &calls[..i], &calls[i])
+    })
+}
+
+fn outcome_is(dealer: Direction, calls: &[Call], want: FileContract) -> bool {
+    let (level, strain, dbl, declarer) = want;
+    auction::contract(dealer, calls).is_some_and(|c| {
+        c.level == level
+            && c.strain == strain
+            && c.declarer == declarer
+            && (c.doubled as u8 + c.redoubled as u8) == dbl
+    })
+}
+
+/// `[Contract "4SX"]` + `[Declarer "S"]` → (4, Spades, 1, South). None for a
+/// passed-out board or anything unreadable.
+fn file_contract(b: &bridge_types::Board) -> Option<FileContract> {
+    use bridge_types::Strain;
+    let text = b.contract.as_deref()?.trim().to_ascii_uppercase();
+    let declarer = b.declarer?;
+    let mut ch = text.chars();
+    let level = ch.next()?.to_digit(10)? as u8;
+    if !(1..=7).contains(&level) {
+        return None;
+    }
+    let rest: String = ch.collect();
+    let (strain, tail) = match rest.chars().next()? {
+        'C' => (Strain::Clubs, &rest[1..]),
+        'D' => (Strain::Diamonds, &rest[1..]),
+        'H' => (Strain::Hearts, &rest[1..]),
+        'S' => (Strain::Spades, &rest[1..]),
+        'N' => (
+            Strain::NoTrump,
+            rest.strip_prefix("NT").unwrap_or(&rest[1..]),
+        ),
+        _ => return None,
+    };
+    let dbl = match tail {
+        "" => 0,
+        "X" => 1,
+        "XX" => 2,
+        _ => return None,
+    };
+    Some((level, strain, dbl, declarer))
+}
+
+/// Passes round to declarer, the contract, any double and redouble, then
+/// passes to the end.
+fn synthesize(dealer: Direction, want: FileContract) -> Vec<Call> {
+    let (level, strain, dbl, declarer) = want;
+    let mut calls = Vec::new();
+    while auction::caller_at(dealer, calls.len()) != declarer {
+        calls.push(Call::Pass);
+    }
+    calls.push(Call::Bid { level, strain });
+    if dbl >= 1 {
+        calls.push(Call::Double);
+    }
+    if dbl == 2 {
+        calls.push(Call::Redouble);
+    }
+    while !auction::is_complete(&calls) {
+        calls.push(Call::Pass);
+    }
+    calls
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -543,6 +704,12 @@ impl TableState {
                 .map(|(_, c)| format!("{}{}", c.suit.to_char(), c.rank.to_char()))
                 .collect::<Vec<_>>(),
             "claim": f.claim.as_ref().map(claim_json),
+            // What the source file says this board's auction and play are, so
+            // a client can hold students to it ("must match the file").
+            "script": {
+                "auction": self.board.script_auction.as_ref().map(ScriptAuction::to_json),
+                "play": self.board.play_line.as_ref().map(PlayLine::to_json),
+            },
             "hands": hands,
             "legal": legal_actions,
         })
@@ -581,6 +748,7 @@ mod tests {
             vulnerable: Vulnerability::None,
             deal: Deal::from_pbn(DEAL).unwrap(),
             play_line: None,
+            script_auction: None,
         })
     }
 
@@ -1003,5 +1171,71 @@ mod tests {
         assert_eq!(f.claim, None);
         assert_eq!(f.next_to_act, Some(West));
         assert_eq!(f.tricks_left(), 13);
+    }
+
+    fn board_from(pbn: &str) -> bridge_types::Board {
+        bridge_encodings::pbn::read_pbn(pbn).unwrap().remove(0)
+    }
+    const LESSON_DEAL: &str =
+        "[Deal \"N:742.8762.9763.54 63.AJ3.K52.KQJ62 KQT98.T95.T84.A3 AJ5.KQ4.AQJ.T987\"]\n";
+    fn calls_text(a: &ScriptAuction) -> String {
+        a.calls
+            .iter()
+            .map(|c| c.to_pbn())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn the_files_auction_as_written_padded_or_made_up_from_the_contract() {
+        use Direction::*;
+        // complete as written
+        let b = board_from(&format!("[Board \"1\"]\n[Dealer \"S\"]\n{LESSON_DEAL}[Auction \"S\"]\n1C 1S 3C Pass\n3NT Pass Pass Pass\n"));
+        let a = ScriptAuction::from_board(&b, South).unwrap();
+        assert_eq!(calls_text(&a), "1C 1S 3C Pass 3NT Pass Pass Pass");
+        assert!(!a.synthetic);
+
+        // stops at the student's turn; the contract tag says how it ends
+        let b = board_from(&format!("[Board \"1\"]\n[Dealer \"S\"]\n{LESSON_DEAL}[Contract \"3NT\"]\n[Declarer \"S\"]\n[Auction \"S\"]\n1C 1S 3C Pass\n3NT +\n"));
+        let a = ScriptAuction::from_board(&b, South).unwrap();
+        assert_eq!(calls_text(&a), "1C 1S 3C Pass 3NT Pass Pass Pass");
+        assert!(!a.synthetic);
+
+        // only a contract: passes round to declarer, the bid, the double
+        let b = board_from(&format!(
+            "[Board \"1\"]\n[Dealer \"W\"]\n{LESSON_DEAL}[Contract \"4SX\"]\n[Declarer \"E\"]\n"
+        ));
+        let a = ScriptAuction::from_board(&b, West).unwrap();
+        assert_eq!(calls_text(&a), "Pass Pass 4S X Pass Pass Pass");
+        assert!(a.synthetic);
+        let c = auction::contract(West, &a.calls).unwrap();
+        assert_eq!((c.level, c.declarer, c.doubled), (4, East, true));
+
+        // an unfinished auction that doesn't reach the contract: made up instead
+        let b = board_from(&format!("[Board \"1\"]\n[Dealer \"S\"]\n{LESSON_DEAL}[Contract \"2HXX\"]\n[Declarer \"N\"]\n[Auction \"S\"]\n1C +\n"));
+        let a = ScriptAuction::from_board(&b, South).unwrap();
+        assert_eq!(calls_text(&a), "Pass Pass 2H X XX Pass Pass Pass");
+
+        // nothing usable
+        let b = board_from(&format!("[Board \"1\"]\n[Dealer \"S\"]\n{LESSON_DEAL}"));
+        assert!(ScriptAuction::from_board(&b, South).is_none());
+        let b = board_from(&format!(
+            "[Board \"1\"]\n[Dealer \"S\"]\n{LESSON_DEAL}[Auction \"S\"]\n1NT Pass +\n"
+        ));
+        assert!(
+            ScriptAuction::from_board(&b, South).is_none(),
+            "unfinished, no contract"
+        );
+    }
+
+    #[test]
+    fn a_play_line_turns_with_the_deal() {
+        use Direction::*;
+        let b = board_from(&format!("[Board \"1\"]\n[Dealer \"S\"]\n{LESSON_DEAL}[Contract \"3NT\"]\n[Declarer \"S\"]\n[Play \"W\"]\nSK S3 S7 S5\n"));
+        let line = PlayLine::from_sequence(b.play.as_ref()).unwrap();
+        let sk = Card::new(Suit::Spades, bridge_types::Rank::King);
+        assert_eq!(line.card_for(West, 0), Some(sk));
+        assert_eq!(line.rotated().card_for(North, 0), Some(sk));
+        assert_eq!(line.to_json()["W"], json!(["SK"]));
     }
 }

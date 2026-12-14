@@ -213,7 +213,10 @@ async fn bot_turn_pending(room: &Room) -> bool {
     let inner = room.state.lock().await;
     let f = inner.table.fold();
     match f.next_to_act {
-        Some(seat) => mode_allows_bot(&inner, &f) && is_bot_seat(&inner, &f, seat),
+        Some(seat) => {
+            mode_allows_bot(&inner, &f)
+                && (mode_forces_bot(&inner, &f) || is_bot_seat(&inner, &f, seat))
+        }
         None => false,
     }
 }
@@ -226,7 +229,43 @@ fn mode_allows_bot(inner: &crate::rooms::RoomInner, f: &crate::table::Folded) ->
 }
 
 fn mode_forces_bot(inner: &crate::rooms::RoomInner, f: &crate::table::Folded) -> bool {
-    inner.board_mode == crate::rooms::BoardMode::PlayOnly && f.phase == Phase::Bidding
+    (inner.board_mode == crate::rooms::BoardMode::PlayOnly && f.phase == Phase::Bidding)
+        || file_lead_due(inner, f)
+}
+
+/// The file's opening lead is to be played now, whoever is on lead: the
+/// teacher asked for it (`file_lead`), no card is down yet, and the file
+/// records the leader's first card. (Whether it's legal is checked when the
+/// card is chosen; `line_card` falls back to the real bot if not.)
+fn file_lead_due(inner: &crate::rooms::RoomInner, f: &crate::table::Folded) -> bool {
+    inner.file_lead
+        && f.phase == Phase::Play
+        && f.played.is_empty()
+        && f.next_to_act.is_some_and(|seat| {
+            // the file's lead, and it's in the leader's hand (a bad file must
+            // never let a bot lead for a human)
+            let board = &inner.table.board;
+            board
+                .play_line
+                .as_ref()
+                .and_then(|l| l.card_for(seat, 0))
+                .is_some_and(|c| board.deal.hand(seat).cards().contains(&c))
+        })
+}
+
+/// The file's next call for a bot (or, on a play-only board, for every seat),
+/// while the auction so far is the file's: like the recorded play line, a
+/// lesson's auction is followed until someone leaves it, then the bot bids as
+/// usual. A made-up auction (from the contract alone) is only for play-only
+/// boards, which skip the bidding anyway. None → the bot bids as usual.
+fn script_call(inner: &crate::rooms::RoomInner, calls: &[Call]) -> Option<Call> {
+    let script = inner.table.board.script_auction.as_ref()?;
+    let play_only = inner.board_mode == crate::rooms::BoardMode::PlayOnly;
+    if script.synthetic && !play_only {
+        return None;
+    }
+    (script.calls.len() > calls.len() && script.calls[..calls.len()] == *calls)
+        .then(|| script.calls[calls.len()].clone())
 }
 
 /// Whether the bot driver should act for `seat`. Control of the dummy
@@ -261,6 +300,8 @@ enum Pending {
         calls: Vec<Call>,
         /// PassBot: this seat's side is set to always pass — skip the bidder.
         pass: bool,
+        /// The file's call for this turn, while the auction follows it.
+        script: Option<Call>,
         /// The opponents' explained calls, for Rusty's `meanings`.
         meanings: Option<String>,
     },
@@ -346,6 +387,7 @@ async fn act_once(room: &Room) -> bool {
             Phase::Bidding => Pending::Bid {
                 seat,
                 seq,
+                script: script_call(&inner, &f.calls),
                 board: Box::new(inner.table.board.clone()),
                 calls: f.calls.clone(),
                 pass: inner.pass_sides.contains(&crate::sessions::Side::of(seat)),
@@ -406,6 +448,7 @@ async fn act_once(room: &Room) -> bool {
         Pending::Bid {
             seat,
             seq,
+            script,
             board,
             calls,
             pass,
@@ -420,7 +463,10 @@ async fn act_once(room: &Room) -> bool {
             // (Rick, 2026-07-06).
             // PassBot: this side always passes (BBO-style bidding practice) —
             // skip the bidder entirely. Cardplay is unaffected (handled below).
-            let (call, via) = if pass {
+            let (call, via) = if let Some(call) = script {
+                // the file's auction, while it's followed (every seat on play-only)
+                (call, "script")
+            } else if pass {
                 (Call::Pass, "passbot")
             } else {
                 match mode {
@@ -1038,5 +1084,65 @@ mod tests {
             Some(North)
         );
         assert!(!bot_turn_pending(&room).await, "human reclaimed the seat");
+    }
+
+    /// A play-only board with the file's auction bids it for every seat, humans
+    /// included; the file's lead is played for a human leader.
+    #[tokio::test]
+    async fn the_files_auction_and_lead_are_played_for_every_seat() {
+        use Direction::*;
+        let pbn = "[Board \"1\"]\n[Dealer \"W\"]\n[Vulnerable \"None\"]\n[Deal \"N:742.8762.9763.54 63.AJ3.K52.KQJ62 KQT98.T95.T84.A3 AJ5.KQ4.AQJ.T987\"]\n[Auction \"W\"]\nPass Pass 1S Pass\nPass Pass\n[Play \"S\"]\nSK - - -\n";
+        let board = crate::rooms::board_from_pbn(pbn, 0, 1).unwrap();
+        let room = crate::rooms::Room::new_for_test("t");
+        {
+            let mut inner = room.state.lock().await;
+            inner.table = crate::table::TableState::new(board);
+            for (sub, seat) in ["u1", "u2", "u3", "u4"]
+                .iter()
+                .zip([South, West, North, East])
+            {
+                inner.try_seat(seat, sub, sub);
+            }
+        }
+        // all human, bid-and-play: nobody bids for them (a bot would bid the file's call)
+        assert!(!bot_turn_pending(&room).await);
+        {
+            let inner = room.state.lock().await;
+            let f = inner.table.fold();
+            assert_eq!(script_call(&inner, &f.calls), Some(Call::Pass));
+        }
+        {
+            let mut inner = room.state.lock().await;
+            inner.board_mode = crate::rooms::BoardMode::PlayOnly;
+            let f = inner.table.fold();
+            assert_eq!(script_call(&inner, &f.calls), Some(Call::Pass));
+        }
+        assert!(
+            bot_turn_pending(&room).await,
+            "play-only: the file's auction is bid"
+        );
+        // run the auction through the script
+        loop {
+            let mut inner = room.state.lock().await;
+            let f = inner.table.fold();
+            if f.phase != Phase::Bidding {
+                break;
+            }
+            let call = script_call(&inner, &f.calls).unwrap();
+            let seat = f.next_to_act.unwrap();
+            inner.table.apply(Action::Call { seat, call }).unwrap();
+        }
+        let inner = room.state.lock().await;
+        let f = inner.table.fold();
+        assert_eq!(f.contract.as_ref().map(|c| c.declarer), Some(East));
+        assert_eq!(f.next_to_act, Some(South), "South (a human) is on lead");
+        assert!(!file_lead_due(&inner, &f), "no file lead asked for");
+        drop(inner);
+        room.state.lock().await.file_lead = true;
+        let inner = room.state.lock().await;
+        let f = inner.table.fold();
+        assert!(file_lead_due(&inner, &f), "the file's ♠K is led for South");
+        drop(inner);
+        assert!(bot_turn_pending(&room).await);
     }
 }

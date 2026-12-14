@@ -229,6 +229,7 @@ pub fn parse_boards(pbn: &str) -> Result<Vec<BoardSetup>, String> {
             vulnerable: b.vulnerable,
             deal: b.deal.clone(),
             play_line: crate::table::PlayLine::from_sequence(b.play.as_ref()),
+            script_auction: crate::table::ScriptAuction::from_board(b, dealer),
         });
     }
     if out.is_empty() {
@@ -333,6 +334,9 @@ pub struct Session {
     /// `mode`), so an in-place solo→served upgrade keeps bidding-only vs
     /// bid-and-play instead of always defaulting to play.
     board_mode: std::sync::atomic::AtomicU8,
+    /// Session default for `RoomInner::file_lead` (the file's opening lead is
+    /// played for whoever leads); new tables inherit it.
+    file_lead: std::sync::atomic::AtomicBool,
     /// Teacher pause: bots stop acting until resumed (Shark "Stop play").
     bots_paused: std::sync::atomic::AtomicBool,
     /// The loaded set + label + lockstep pointer. Swappable at runtime
@@ -428,6 +432,7 @@ impl Session {
                 board_mode: std::sync::atomic::AtomicU8::new(
                     crate::rooms::BoardMode::default() as u8
                 ),
+                file_lead: std::sync::atomic::AtomicBool::new(false),
                 bots_paused: std::sync::atomic::AtomicBool::new(false),
                 deck: Mutex::new(Deck {
                     boards: Arc::new(boards),
@@ -500,7 +505,11 @@ impl Session {
         );
         // New tables inherit the session's bot backend + board mode.
         room.set_bot_mode(self.bot_mode());
-        room.state.lock().await.board_mode = self.board_mode();
+        {
+            let mut inner = room.state.lock().await;
+            inner.board_mode = self.board_mode();
+            inner.file_lead = self.file_lead();
+        }
         self.rooms.write().await.push(room.clone());
         crate::bots::ensure_keepalive(room.clone());
         if !self.bots_paused() {
@@ -541,6 +550,21 @@ impl Session {
         self.bot_mode.store(mode as u8, Ordering::SeqCst);
         for room in self.rooms_snapshot().await {
             room.set_bot_mode(mode);
+            if !self.bots_paused() {
+                crate::bots::kick(room);
+            }
+        }
+        self.notify_lobby();
+    }
+    pub fn file_lead(&self) -> bool {
+        self.file_lead.load(Ordering::SeqCst)
+    }
+    /// Play (or stop playing) the source file's opening lead for whoever is
+    /// on lead, at every table and future ones.
+    pub async fn set_file_lead(&self, on: bool) {
+        self.file_lead.store(on, Ordering::SeqCst);
+        for room in self.rooms_snapshot().await {
+            room.state.lock().await.file_lead = on;
             if !self.bots_paused() {
                 crate::bots::kick(room);
             }
@@ -1537,6 +1561,7 @@ impl Session {
             "seat_policy": self.seat_policy().key(),
             "bot_mode": self.bot_mode().as_str(),
             "board_mode": self.board_mode().as_str(),
+            "file_lead": self.file_lead(),
             "bots_paused": self.bots_paused(),
             "boards": {
                 "total": total,
