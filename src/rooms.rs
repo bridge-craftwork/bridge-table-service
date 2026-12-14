@@ -134,8 +134,9 @@ pub enum BoardMode {
     /// Board completes at the final contract; all hands revealed for
     /// discussion. No cardplay (bots don't act, plays are rejected).
     BidOnly,
-    /// The auction is automatic: BBA bids EVERY seat (humans included,
-    /// silently); play starts at the resulting contract.
+    /// The auction is automatic, for EVERY seat (humans included, silently):
+    /// the source file's auction when the board has one (`script_auction`),
+    /// otherwise BBA's. Play starts at the resulting contract.
     PlayOnly,
 }
 
@@ -227,6 +228,9 @@ pub struct RoomInner {
     pub board_index: usize,
     /// How boards run at this table (see `BoardMode`).
     pub board_mode: BoardMode,
+    /// Play the source file's opening lead for whoever is on lead (third-hand
+    /// lessons), then play on as usual. See bots.rs `mode_forces_bot`.
+    pub file_lead: bool,
     /// Bot-takeover grace for this room's seats (see `TakeoverGrace`); set
     /// from the owning session's kind.
     pub takeover: TakeoverGrace,
@@ -263,6 +267,7 @@ impl Room {
                 seats: HashMap::new(),
                 board_index: 0,
                 board_mode: BoardMode::default(),
+                file_lead: false,
                 takeover,
                 no_bot: HashSet::new(),
                 reservations: HashMap::new(),
@@ -706,6 +711,7 @@ pub fn random_board(number: u32) -> BoardSetup {
         vulnerable: vulnerability_for(number),
         deal,
         play_line: None,
+        script_auction: None,
     }
 }
 
@@ -722,6 +728,10 @@ pub fn board_from_pbn(pbn: &str, rotate: u8, number: u32) -> Result<BoardSetup, 
         vulnerable: b.vulnerable,
         deal: b.deal.clone(),
         play_line: crate::table::PlayLine::from_sequence(b.play.as_ref()),
+        script_auction: crate::table::ScriptAuction::from_board(
+            b,
+            b.dealer.unwrap_or(Direction::North),
+        ),
     };
     if setup.deal.total_cards() != 52 {
         return Err(format!(
@@ -735,22 +745,28 @@ pub fn board_from_pbn(pbn: &str, rotate: u8, number: u32) -> Result<BoardSetup, 
     Ok(setup)
 }
 
-/// Rotate every hand (and the dealer) one seat clockwise.
+/// Rotate every hand (and the dealer) one seat clockwise. The vulnerability
+/// turns with the deal (North-South's hands are now East-West's), and so do
+/// the file's play line and auction (the auction is dealer-relative, so its
+/// calls stay as they are).
 fn rotate_board_one(b: BoardSetup) -> BoardSetup {
-    use bridge_types::Deal;
+    use bridge_types::{Deal, Vulnerability};
     let mut deal = Deal::new();
     for seat in Direction::ALL {
         deal.set_hand(seat.next(), b.deal.hand(seat).clone());
     }
+    let vulnerable = match b.vulnerable {
+        Vulnerability::NorthSouth => Vulnerability::EastWest,
+        Vulnerability::EastWest => Vulnerability::NorthSouth,
+        v => v,
+    };
     BoardSetup {
         number: b.number,
         dealer: b.dealer.next(),
-        vulnerable: b.vulnerable,
+        vulnerable,
         deal,
-        // A rotation moves each hand to a new seat; the recorded line's seat
-        // assignments no longer match, so drop it (coaching boards aren't
-        // rotated in practice).
-        play_line: None,
+        play_line: b.play_line.as_ref().map(crate::table::PlayLine::rotated),
+        script_auction: b.script_auction,
     }
 }
 
@@ -768,6 +784,7 @@ pub fn placeholder_board() -> BoardSetup {
         vulnerable: b.vulnerable,
         deal: b.deal.clone(),
         play_line: None,
+        script_auction: None,
     }
 }
 
@@ -783,6 +800,7 @@ fn demo_board() -> BoardSetup {
         vulnerable: b.vulnerable,
         deal: b.deal.clone(),
         play_line: None,
+        script_auction: None,
     }
 }
 
@@ -827,6 +845,18 @@ mod tests {
         assert_eq!(r.deal.hand(Direction::East).cards().to_vec(), north_cards);
         assert_eq!(r.deal.total_cards(), 52);
 
+        // The vulnerability and the file's play turn with the deal.
+        let pbn_ns = "[Board \"7\"]\n[Dealer \"S\"]\n[Vulnerable \"NS\"]\n[Deal \"N:K843.T542.J6.863 AQJ7.K.Q75.AT942 962.AJ7.KT82.J75 T5.Q9863.A943.KQ\"]\n[Contract \"2S\"]\n[Declarer \"N\"]\n[Play \"E\"]\nHK - - -\n";
+        let r = board_from_pbn(pbn_ns, 1, 99).unwrap();
+        assert_eq!(r.vulnerable, Vulnerability::EastWest);
+        let hk = bridge_types::Card::new(bridge_types::Suit::Hearts, bridge_types::Rank::King);
+        assert_eq!(
+            r.play_line.as_ref().unwrap().card_for(Direction::South, 0),
+            Some(hk)
+        );
+        assert!(r.deal.hand(Direction::South).cards().contains(&hk));
+        assert!(r.script_auction.as_ref().unwrap().synthetic);
+
         // Garbage and short deals are rejected.
         assert!(board_from_pbn("not pbn at all", 0, 1).is_err());
     }
@@ -839,6 +869,7 @@ mod tests {
             seats: HashMap::new(),
             board_index: 0,
             board_mode: BoardMode::default(),
+            file_lead: false,
             takeover: TakeoverGrace::DEFAULT,
             no_bot: HashSet::new(),
             reservations: HashMap::new(),
@@ -908,6 +939,7 @@ mod tests {
             seats: HashMap::new(),
             board_index: 0,
             board_mode: BoardMode::default(),
+            file_lead: false,
             takeover: TakeoverGrace::DEFAULT,
             no_bot: HashSet::new(),
             reservations: HashMap::new(),

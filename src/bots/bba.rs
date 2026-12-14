@@ -170,6 +170,7 @@ mod tests {
             )
             .unwrap(),
             play_line: None,
+            script_auction: None,
         }
     }
 
