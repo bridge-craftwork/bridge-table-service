@@ -41,6 +41,9 @@
 //!                        two_per_ns|pairs_ns|manual"} |
 //!                    {"t":"set_bot_mode","mode":"rules|real|random|slow"} |
 //!                    {"t":"pause_bots","on":bool}
+//!                    display relay (src/display.rs; anyone, checked there):
+//!                    {"t":"display","to":"all"|"teacher"|"table:ID"|"seat:ID:S",
+//!                        "key":"…","op":"set"|"append"|"clear","value":…}
 //!   server → client: {"t":"welcome"…} then {"t":"snapshot"…} on join,
 //!                    after any undo/board change, and after the opening
 //!                    lead; {"t":"event"…} per action (a bot's bid_made
@@ -49,6 +52,8 @@
 //!                    "auction_notes" keeps them, index-aligned with
 //!                    "auction", null where no bot explained); {"t":"lobby"…}
 //!                    (teachers, on join and on any session change);
+//!                    {"t":"display"…} (as sent, stamped with "from" and
+//!                    "at") and {"t":"display_state","items":[…]} on join;
 //!                    {"t":"error"…}; {"t":"ping"}
 //!
 //! Routing: the verified ticket's `session_id` selects a live session
@@ -289,6 +294,8 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
         let s = stage.state.lock().await;
         crate::stage::worth_sending(&s).then(|| crate::stage::snapshot(&s))
     };
+    let mut display_events = session.display.tx.subscribe();
+    let mut display_limit = crate::display::RateLimit::default();
     let (mut tx, mut rx) = socket.split();
     if tx.send(Message::Text(welcome)).await.is_err()
         || tx.send(Message::Text(snapshot)).await.is_err()
@@ -299,6 +306,9 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
         if tx.send(Message::Text(s)).await.is_err() {
             return;
         }
+    }
+    if !send_display_state(&mut tx, &session, is_host, Some(&room.id), &seats).await {
+        return;
     }
 
     loop {
@@ -352,6 +362,10 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
                                 {
                                     break;
                                 }
+                                // a new table or seat: what's addressed to it now
+                                if !send_display_state(&mut tx, &session, is_host, Some(&room.id), &seats).await {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -365,6 +379,9 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
             staged = stage_events.recv() => {
                 if !forward_stage(&mut tx, &stage, staged).await { break; }
             }
+            shown = display_events.recv() => {
+                if !forward_display(&mut tx, &session, shown, is_host, Some(&room.id), &seats).await { break; }
+            }
             incoming = rx.next() => {
                 let Some(Ok(msg)) = incoming else { break };
                 let Message::Text(text) = msg else { continue };
@@ -372,6 +389,13 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
                     let _ = tx.send(Message::Text(err_msg("bad_json", "unparseable message"))).await;
                     continue;
                 };
+                if v["t"].as_str() == Some("display") {
+                    let from = crate::display::Sender { is_host, name: &ticket.name, role: &ticket.role, table: Some(&room.id), seats: &seats };
+                    if let Some(err) = relay_display(&session, &from, &v, &mut display_limit).await {
+                        if tx.send(Message::Text(err)).await.is_err() { break; }
+                    }
+                    continue;
+                }
                 // Leaving ON PURPOSE is not the same as vanishing. A closed tab keeps
                 // the seat (zombie-seat policy: a reconnect rebinds it, a bot covers
                 // after the grace) — right for a dropped connection, but it leaves the
@@ -586,6 +610,8 @@ async fn handle_teacher(
         let s = stage.state.lock().await;
         crate::stage::worth_sending(&s).then(|| crate::stage::snapshot(&s))
     };
+    let mut display_events = session.display.tx.subscribe();
+    let mut display_limit = crate::display::RateLimit::default();
     let (mut tx, mut rx) = socket.split();
     if tx.send(Message::Text(welcome)).await.is_err()
         || tx.send(Message::Text(lobby)).await.is_err()
@@ -596,6 +622,10 @@ async fn handle_teacher(
         if tx.send(Message::Text(s)).await.is_err() {
             return;
         }
+    }
+    // The console sees everything on the relay: what it set, and what students sent.
+    if !send_display_state(&mut tx, &session, true, None, &[]).await {
+        return;
     }
 
     loop {
@@ -621,6 +651,9 @@ async fn handle_teacher(
             }
             staged = stage_events.recv() => {
                 if !forward_stage(&mut tx, &stage, staged).await { break; }
+            }
+            shown = display_events.recv() => {
+                if !forward_display(&mut tx, &session, shown, true, None, &[]).await { break; }
             }
             broadcasted = recv_opt(&mut kibitz_events) => {
                 let Some(room) = &kibitz else { continue };
@@ -659,6 +692,12 @@ async fn handle_teacher(
                     continue;
                 };
                 match v["t"].as_str() {
+                    Some("display") => {
+                        let from = crate::display::Sender { is_host: true, name: &ticket.name, role: "teacher", table: None, seats: &[] };
+                        if let Some(err) = relay_display(&session, &from, &v, &mut display_limit).await {
+                            if tx.send(Message::Text(err)).await.is_err() { break; }
+                        }
+                    }
                     // A pairing code for lesson-stage / the presenter page (replaces any earlier one).
                     Some("stage_pair") => {
                         let code = state.stage.pair(&session.id).await;
@@ -740,6 +779,109 @@ async fn handle_teacher(
     broadcast_roster(&session).await;
     session.notify_lobby();
     tracing::info!(event = "ws_left", sub = %ticket.sub, role = "teacher", session = %session.id, "");
+}
+
+// ---------------------------------------------------------------------------
+// The display relay (src/display.rs)
+// ---------------------------------------------------------------------------
+
+type WsTx = futures_util::stream::SplitSink<WebSocket, Message>;
+
+/// Check, store and broadcast a client's `display` frame. Returns an error
+/// frame for the sender when it's refused.
+async fn relay_display(
+    session: &Session,
+    from: &crate::display::Sender<'_>,
+    v: &Value,
+    limit: &mut crate::display::RateLimit,
+) -> Option<String> {
+    if !limit.allow() {
+        return Some(err_msg(
+            "rate_limited",
+            "too many display frames: slow down",
+        ));
+    }
+    let ids: Vec<String> = session
+        .rooms_snapshot()
+        .await
+        .iter()
+        .map(|r| r.id.clone())
+        .collect();
+    let frame = match crate::display::parse(v, from, |id| ids.iter().any(|x| x == id)) {
+        Ok(f) => f,
+        Err(code) => return Some(err_msg(code, "display frame refused")),
+    };
+    let mut st = session.display.state.lock().await;
+    match crate::display::apply(&mut st, frame) {
+        Ok(out) => {
+            drop(st);
+            let _ = session.display.tx.send(out);
+            None
+        }
+        Err(code) => Some(err_msg(code, "display frame refused")),
+    }
+}
+
+/// Everything on the relay addressed to this connection (nothing sent when
+/// there's nothing). Returns false when the socket is gone.
+async fn send_display_state(
+    tx: &mut WsTx,
+    session: &Session,
+    sees_all: bool,
+    table: Option<&str>,
+    seats: &[Direction],
+) -> bool {
+    let snap = {
+        let st = session.display.state.lock().await;
+        crate::display::snapshot_for(
+            &st,
+            &crate::display::Viewer {
+                sees_all,
+                table,
+                seats,
+            },
+        )
+    };
+    match snap {
+        Some(s) => tx.send(Message::Text(s)).await.is_ok(),
+        None => true,
+    }
+}
+
+/// Forward one relayed frame if it's addressed to this connection. Returns
+/// false when the socket is gone.
+async fn forward_display(
+    tx: &mut WsTx,
+    session: &Session,
+    got: Result<String, tokio::sync::broadcast::error::RecvError>,
+    sees_all: bool,
+    table: Option<&str>,
+    seats: &[Direction],
+) -> bool {
+    match got {
+        Ok(frame) => {
+            let to = serde_json::from_str::<Value>(&frame)
+                .ok()
+                .and_then(|v| v["to"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            if crate::display::reaches(
+                &to,
+                &crate::display::Viewer {
+                    sees_all,
+                    table,
+                    seats,
+                },
+            ) {
+                return tx.send(Message::Text(frame)).await.is_ok();
+            }
+            true
+        }
+        // Fell behind (a burst of chat): resend everything addressed here.
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+            send_display_state(tx, session, sees_all, table, seats).await
+        }
+        Err(_) => true,
+    }
 }
 
 // ---------------------------------------------------------------------------
