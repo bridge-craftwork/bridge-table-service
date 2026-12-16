@@ -30,6 +30,9 @@
 //!                    {"t":"claim_ruling","table"?:ID,"seat":"S","tricks":N,
 //!                        "plays_seen":K}  (teacher-directed claim, unchecked) |
 //!                    {"t":"kibitz","table":ID} |
+//!                    {"t":"bid","table"?:ID,"call":"2H"} |
+//!                    {"t":"play","table"?:ID,"card":"SQ"}  (for the seat on
+//!                        turn: a bot off the lesson, an absent player) |
 //!                    runtime deal source + lockstep board nav (§Phase 3.1):
 //!                    {"t":"load_boards","boards_pbn":"…","label":"…",
 //!                        "mode"?:"bid-and-play|bid-only|play-only","lead"?:bool} |
@@ -1329,6 +1332,24 @@ async fn handle_teacher_msg(
             session.notify_recheck();
             None
         }
+        // The teacher makes the call or plays the card for the seat on turn at
+        // a table (`table`, else the kibitzed one): a bot that strays from the
+        // lesson (pause the bots, play the card, resume), or an absent player.
+        //   {t:"bid", table?, call}   {t:"play", table?, card}
+        Some("bid") | Some("play") => {
+            let room = match v["table"].as_str() {
+                Some(id) => session.room_by_id(id).await,
+                None => kibitz.cloned(),
+            };
+            let Some(room) = room else {
+                return Some(err_msg("no_table", "name a table to bid or play for"));
+            };
+            let turn = room.state.lock().await.table.fold().next_to_act;
+            let Some(turn) = turn else {
+                return Some(err_msg("rejected", "no one is on turn"));
+            };
+            handle_client_msg(&room, Some(session), ticket, &[turn], v).await
+        }
         Some("undo") => {
             // Teacher undo applies to the kibitzed table.
             let Some(room) = kibitz else {
@@ -1929,6 +1950,52 @@ async fn handle_client_msg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The teacher bids for the seat on turn at a named table; with no table
+    // and none kibitzed, it is refused.
+    #[tokio::test]
+    async fn teacher_bids_for_the_seat_on_turn() {
+        let pbn = "[Board \"1\"]\n[Dealer \"N\"]\n[Vulnerable \"None\"]\n\
+            [Deal \"N:K843.T542.J6.863 AQJ7.K.Q75.AT942 962.AJ7.KT82.J75 T5.Q9863.A943.KQ\"]\n";
+        let session = Session::new(
+            "s1".into(),
+            crate::sessions::SessionKind::TeacherSet,
+            "owner-1".into(),
+            crate::sessions::SeatPolicy::FirstFree,
+            crate::sessions::parse_boards(pbn).unwrap(),
+            2,
+        );
+        let ticket = Ticket {
+            sub: "owner-1".into(),
+            name: "Rick".into(),
+            session_id: "s1".into(),
+            role: "teacher".into(),
+            exp: i64::MAX,
+        };
+        let room = session.rooms_snapshot().await[0].clone();
+        let turn = room.state.lock().await.table.fold().next_to_act;
+        assert_eq!(turn, Some(Direction::North));
+        let reply = handle_teacher_msg(
+            &session,
+            None,
+            &ticket,
+            &json!({ "t": "bid", "table": room.id, "call": "1C" }),
+        )
+        .await;
+        assert!(reply.is_none(), "accepted: {reply:?}");
+        assert_eq!(
+            room.state.lock().await.table.fold().next_to_act,
+            Some(Direction::East)
+        );
+        let refused = handle_teacher_msg(
+            &session,
+            None,
+            &ticket,
+            &json!({ "t": "bid", "call": "1D" }),
+        )
+        .await;
+        assert!(refused.unwrap().contains("no_table"));
+    }
 
     #[test]
     fn is_host_control_covers_session_frames_not_play_frames() {
