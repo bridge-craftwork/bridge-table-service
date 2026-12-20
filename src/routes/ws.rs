@@ -21,6 +21,8 @@
 //!                    seat/token-addressed seat control (friends-table model):
 //!                    {"t":"assign_seat","table"?:ID,"seat":"S"|null,
 //!                        "from"?:"N","token"?:TOKEN,"bot"?:bool}
+//!                        (a person to another table adds "from_table";
+//!                        someone in the lobby is named by "sub")
 //!                        (move | vacate | place; vacate `bot:true`=Seat a bot,
 //!                        else Remove→EMPTY/open) |
 //!                    {"t":"boot","table"?:ID,"seat":"S"}  (vacate alias) |
@@ -1255,6 +1257,8 @@ async fn handle_teacher_msg(
         //   {t:"assign_seat", table?, seat:<dir|null>, from?:<dir>, token?:<str>}
         //   move : from + seat        vacate : from + seat:null
         //   place: token + seat       (Sit self = own token)
+        //   to another table: from_table + from + table + seat
+        //   from the lobby: sub + table + seat
         // `boot` is a thin alias for vacate: {t:"boot", table?, seat:<dir>}.
         Some("assign_seat") | Some("boot") => {
             let parse_dir = |val: &Value| {
@@ -1276,10 +1280,25 @@ async fn handle_teacher_msg(
             // Vacate target: `bot:true` = Seat a bot; else Remove → EMPTY (open,
             // game pauses on that seat until filled).
             let seat_bot = v["bot"].as_bool().unwrap_or(false);
-            match session
-                .assign_seat(table, target, from, token, seat_bot)
-                .await
-            {
+            // The console's drags: a person to another table (`from_table` +
+            // `from`), or someone in the lobby (`sub`) to a seat.
+            let moved = match (v["from_table"].as_str(), v["sub"].as_str(), table, target) {
+                (Some(ft), _, Some(t), Some(seat)) => {
+                    let Some(from) = from else {
+                        return Some(err_msg("bad_seat", "assign_seat.from missing"));
+                    };
+                    session.move_seat((ft, from), (t, seat)).await
+                }
+                (None, Some(sub), Some(t), Some(seat)) => {
+                    session.seat_from_lobby(t, seat, sub).await
+                }
+                _ => {
+                    session
+                        .assign_seat(table, target, from, token, seat_bot)
+                        .await
+                }
+            };
+            match moved {
                 Ok(changed) => {
                     for room in changed {
                         let inner = room.state.lock().await;
