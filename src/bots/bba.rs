@@ -171,6 +171,7 @@ mod tests {
             .unwrap(),
             play_line: None,
             script_auction: None,
+            hot_seat: crate::hot_seat::HotSeat::dealer(Direction::North),
         }
     }
 

@@ -370,7 +370,7 @@ async fn act_once(room: &Room) -> bool {
 
     // Phase A: under the lock, decide whether a bot must act and capture
     // what it needs. The lock is dropped before any HTTP.
-    let pending = {
+    let (deal_no, pending) = {
         let inner = room.state.lock().await;
         let f = inner.table.fold();
         let Some(seat) = f.next_to_act else {
@@ -383,7 +383,7 @@ async fn act_once(room: &Room) -> bool {
             return false;
         }
         let seq = inner.table.seq();
-        match f.phase {
+        let pending = match f.phase {
             Phase::Bidding => Pending::Bid {
                 seat,
                 seq,
@@ -436,7 +436,8 @@ async fn act_once(room: &Room) -> bool {
                 }))
             }
             Phase::Complete => return false,
-        }
+        };
+        (inner.deal_no, pending)
     };
 
     // Phase B: choose. May take seconds (BBA/BEN over HTTP; Rusty is fast); the state
@@ -519,10 +520,10 @@ async fn act_once(room: &Room) -> bool {
     };
 
     // Phase C: re-lock and apply — unless the world moved while we were
-    // thinking (human action or undo). Then the suggestion is stale:
+    // thinking (human action, undo, or a new deal). Then the suggestion is stale:
     // discard it and let the next iteration re-decide from a fresh fold.
     let mut inner = room.state.lock().await;
-    if inner.table.seq() != seq {
+    if inner.deal_no != deal_no || inner.table.seq() != seq {
         tracing::debug!(event = "bot_suggestion_stale", "state changed mid-think");
         return true;
     }

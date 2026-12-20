@@ -144,6 +144,8 @@ pub struct BoardSetup {
     /// with "use the file's auction" (play-only; see bots.rs). `None` when the
     /// file has none we can use.
     pub script_auction: Option<ScriptAuction>,
+    /// The hand the lesson is about (see hot_seat.rs); turns with the deal.
+    pub hot_seat: crate::hot_seat::HotSeat,
 }
 
 /// A board's auction from its source file (Rick's opening-lead and third-hand
@@ -749,6 +751,7 @@ mod tests {
             deal: Deal::from_pbn(DEAL).unwrap(),
             play_line: None,
             script_auction: None,
+            hot_seat: crate::hot_seat::HotSeat::dealer(Direction::North),
         })
     }
 

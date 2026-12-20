@@ -157,6 +157,7 @@ pub async fn make_claim(room: &Arc<Room>, req: ClaimRequest) -> Result<(), Claim
             ruling: req.ruling,
         })
         .map_err(|e| refused("rejected", e))?;
+    inner.human_acted = true;
     let f = inner.table.fold();
     let ev = json!({
         "t": "event",
@@ -336,6 +337,7 @@ mod tests {
             .unwrap(),
             play_line: None,
             script_auction: None,
+            hot_seat: crate::hot_seat::HotSeat::dealer(Direction::North),
         };
         let room = Room::new(
             "t".into(),

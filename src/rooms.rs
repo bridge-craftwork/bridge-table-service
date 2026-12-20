@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use bridge_types::{Call, Direction, Vulnerability};
 use tokio::sync::{broadcast, Mutex, RwLock};
 
+use crate::hot_seat::HotSeat;
 use crate::sessions::{Session, Side};
 use crate::table::{BoardSetup, TableState};
 
@@ -226,6 +227,14 @@ pub struct RoomInner {
     /// Index into the owning session's board list (always 0 for the demo
     /// room). The session's `advance` moves it forward.
     pub board_index: usize,
+    /// Seats the current board is turned from its file, clockwise (hot_seat.rs).
+    pub rotation: u8,
+    /// A person (or the teacher for them) has bid, played or claimed on this
+    /// board, so it must not be dealt again under them.
+    pub human_acted: bool,
+    /// Counts deals, so a bot's answer for the last board is never applied to
+    /// this one (`seq` alone can't tell: both start at 0).
+    pub deal_no: u64,
     /// How boards run at this table (see `BoardMode`).
     pub board_mode: BoardMode,
     /// Play the source file's opening lead for whoever is on lead (third-hand
@@ -266,6 +275,9 @@ impl Room {
                 table: TableState::new(board),
                 seats: HashMap::new(),
                 board_index: 0,
+                rotation: 0,
+                human_acted: false,
+                deal_no: 0,
                 board_mode: BoardMode::default(),
                 file_lead: false,
                 takeover,
@@ -326,6 +338,28 @@ impl Room {
 }
 
 impl RoomInner {
+    /// Deal `board` (0-based `index` in the set) fresh, turned so its hot seat
+    /// lands where the setting puts it at this table.
+    pub fn deal(&mut self, index: usize, board: &BoardSetup, hot: crate::hot_seat::SeatHot) {
+        self.board_index = index;
+        self.rotation = hot.rotation(board.hot_seat, &self.people(), index);
+        let turned = (0..self.rotation).fold(board.clone(), |b, _| rotate_board_one(b));
+        self.table = TableState::new(turned);
+        self.human_acted = false;
+        self.deal_no += 1;
+    }
+
+    /// The seats people are playing (a student gone past the bot-takeover
+    /// grace doesn't count).
+    pub fn people(&self) -> Vec<Direction> {
+        let now = Instant::now();
+        self.seats
+            .keys()
+            .copied()
+            .filter(|&s| !self.seat_bot_controlled(s, false, now))
+            .collect()
+    }
+
     /// Seat `sub` at the first free seat in the order N, S, W, E. If the sub was
     /// already seated (reconnect), rebind that seat instead.
     pub fn seat_or_rebind(&mut self, sub: &str, name: &str) -> Option<Direction> {
@@ -712,6 +746,7 @@ pub fn random_board(number: u32) -> BoardSetup {
         deal,
         play_line: None,
         script_auction: None,
+        hot_seat: HotSeat::dealer(Direction::ALL[((number.max(1) - 1) % 4) as usize]),
     }
 }
 
@@ -732,6 +767,7 @@ pub fn board_from_pbn(pbn: &str, rotate: u8, number: u32) -> Result<BoardSetup, 
             b,
             b.dealer.unwrap_or(Direction::North),
         ),
+        hot_seat: HotSeat::of_board(b, b.dealer.unwrap_or(Direction::North)),
     };
     if setup.deal.total_cards() != 52 {
         return Err(format!(
@@ -767,6 +803,10 @@ fn rotate_board_one(b: BoardSetup) -> BoardSetup {
         deal,
         play_line: b.play_line.as_ref().map(crate::table::PlayLine::rotated),
         script_auction: b.script_auction,
+        hot_seat: HotSeat {
+            seat: b.hot_seat.seat.next(),
+            ..b.hot_seat
+        },
     }
 }
 
@@ -785,6 +825,7 @@ pub fn placeholder_board() -> BoardSetup {
         deal: b.deal.clone(),
         play_line: None,
         script_auction: None,
+        hot_seat: HotSeat::dealer(b.dealer.unwrap_or(Direction::North)),
     }
 }
 
@@ -801,6 +842,7 @@ fn demo_board() -> BoardSetup {
         deal: b.deal.clone(),
         play_line: None,
         script_auction: None,
+        hot_seat: HotSeat::dealer(b.dealer.unwrap_or(Direction::North)),
     }
 }
 
@@ -868,6 +910,9 @@ mod tests {
             table: TableState::new(board),
             seats: HashMap::new(),
             board_index: 0,
+            rotation: 0,
+            human_acted: false,
+            deal_no: 0,
             board_mode: BoardMode::default(),
             file_lead: false,
             takeover: TakeoverGrace::DEFAULT,
@@ -938,6 +983,9 @@ mod tests {
             table: TableState::new(demo_board()),
             seats: HashMap::new(),
             board_index: 0,
+            rotation: 0,
+            human_acted: false,
+            deal_no: 0,
             board_mode: BoardMode::default(),
             file_lead: false,
             takeover: TakeoverGrace::DEFAULT,
