@@ -16,11 +16,16 @@
 //!                        (the claimer's side takes N of the tricks still to
 //!                        play; K = cards played when the client checked it,
 //!                        refused as `claim_stale` if the table differs; see
-//!                        claims.rs);
+//!                        claims.rs) |
+//!                    {"t":"away","on":bool}  (the sender steps away: they keep
+//!                        their seats, marked "away" in `seats`, and a bot plays
+//!                        them until "on":false);
 //!                    host only: {"t":"open_boards","count":N} |
 //!                    seat/token-addressed seat control (friends-table model):
 //!                    {"t":"assign_seat","table"?:ID,"seat":"S"|null,
 //!                        "from"?:"N","token"?:TOKEN,"bot"?:bool}
+//!                        (a person to another table adds "from_table";
+//!                        someone in the lobby is named by "sub")
 //!                        (move | vacate | place; vacate `bot:true`=Seat a bot,
 //!                        else Remove→EMPTY/open) |
 //!                    {"t":"boot","table"?:ID,"seat":"S"}  (vacate alias) |
@@ -1255,6 +1260,8 @@ async fn handle_teacher_msg(
         //   {t:"assign_seat", table?, seat:<dir|null>, from?:<dir>, token?:<str>}
         //   move : from + seat        vacate : from + seat:null
         //   place: token + seat       (Sit self = own token)
+        //   to another table: from_table + from + table + seat
+        //   from the lobby: sub + table + seat
         // `boot` is a thin alias for vacate: {t:"boot", table?, seat:<dir>}.
         Some("assign_seat") | Some("boot") => {
             let parse_dir = |val: &Value| {
@@ -1276,10 +1283,25 @@ async fn handle_teacher_msg(
             // Vacate target: `bot:true` = Seat a bot; else Remove → EMPTY (open,
             // game pauses on that seat until filled).
             let seat_bot = v["bot"].as_bool().unwrap_or(false);
-            match session
-                .assign_seat(table, target, from, token, seat_bot)
-                .await
-            {
+            // The console's drags: a person to another table (`from_table` +
+            // `from`), or someone in the lobby (`sub`) to a seat.
+            let moved = match (v["from_table"].as_str(), v["sub"].as_str(), table, target) {
+                (Some(ft), _, Some(t), Some(seat)) => {
+                    let Some(from) = from else {
+                        return Some(err_msg("bad_seat", "assign_seat.from missing"));
+                    };
+                    session.move_seat((ft, from), (t, seat)).await
+                }
+                (None, Some(sub), Some(t), Some(seat)) => {
+                    session.seat_from_lobby(t, seat, sub).await
+                }
+                _ => {
+                    session
+                        .assign_seat(table, target, from, token, seat_bot)
+                        .await
+                }
+            };
+            match moved {
                 Ok(changed) => {
                     for room in changed {
                         let inner = room.state.lock().await;
@@ -1604,6 +1626,24 @@ async fn handle_client_msg(
         | Some("kick")
         | Some("set_pass_sides") => Some(err_msg("not_host", "seat management is host-only")),
         Some("claim_ruling") => Some(err_msg("not_host", "claim rulings are host-only")),
+        // Stepping away: the seat stays theirs, a bot plays it until they're back.
+        Some("away") => {
+            let on = v["on"].as_bool().unwrap_or(true);
+            let mut inner = room.state.lock().await;
+            if !inner.set_away(&ticket.sub, on) {
+                return None;
+            }
+            let ev = seats_event(room, &inner);
+            drop(inner);
+            room.broadcast(ev);
+            if let (false, Some(session)) = (on, session) {
+                // back on a board nobody has touched: the hot seat may be theirs
+                session.seats_changed(room).await;
+            }
+            room.notify_session_lobby();
+            crate::bots::kick(room.clone());
+            None
+        }
         Some("claim") => {
             if seats.is_empty() {
                 return Some(err_msg("not_seated", "kibitzers cannot claim"));

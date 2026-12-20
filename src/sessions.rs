@@ -615,8 +615,11 @@ impl Session {
             };
             let hot = inner.table.board.hot_seat.seat;
             let people = inner.people();
+            // Someone who stepped away still holds their seat: their table
+            // mates keep the hands they're looking at.
+            let held = people.contains(&hot) || inner.seats.get(&hot).is_some_and(|occ| occ.away);
             if inner.human_acted
-                || (only_if_unmanned && (people.is_empty() || people.contains(&hot)))
+                || (only_if_unmanned && (people.is_empty() || held))
                 || self.seat_hot().rotation(board.hot_seat, &people, index) == inner.rotation
             {
                 return;
@@ -1318,6 +1321,7 @@ impl Session {
                             name: name.clone(),
                             connected: true,
                             disconnected_at: None,
+                            away: false,
                         },
                     );
                     d
@@ -1332,6 +1336,82 @@ impl Session {
             }
             _ => Err("assign_seat needs `from`, or `token`+`seat`".into()),
         }
+    }
+
+    /// The teacher moves a seated person to a seat at another table (dragged in
+    /// the console). A bot takes the seat they leave; if someone holds the new
+    /// seat, the two change places. Returns the rooms whose seats changed.
+    pub async fn move_seat(
+        &self,
+        from: (&str, Direction),
+        to: (&str, Direction),
+    ) -> Result<Vec<Arc<Room>>, String> {
+        if from.0 == to.0 {
+            return self
+                .assign_seat(Some(to.0), Some(to.1), Some(from.1), None, false)
+                .await;
+        }
+        let find = |id: &str| {
+            let id = id.to_string();
+            async move {
+                self.room_by_id(&id)
+                    .await
+                    .ok_or_else(|| format!("unknown table {id}"))
+            }
+        };
+        let (old, new) = (find(from.0).await?, find(to.0).await?);
+        // No arrival may take either seat while they change (rooms are locked
+        // one at a time).
+        let _seat_guard = self.seating.lock().await;
+        let mover = {
+            let mut inner = old.state.lock().await;
+            let Some(occ) = inner.vacate(from.1) else {
+                return Err(format!("seat {:?} is empty", from.1));
+            };
+            inner.set_bot(from.1);
+            occ
+        };
+        let displaced = {
+            let mut inner = new.state.lock().await;
+            let displaced = inner.vacate(to.1);
+            inner.try_place(to.1, mover);
+            displaced
+        };
+        if let Some(occ) = displaced {
+            old.state.lock().await.try_place(from.1, occ);
+        }
+        Ok(vec![old, new])
+    }
+
+    /// The teacher seats someone from the lobby (the lobby frame names them by
+    /// `sub`). Whoever held the seat goes to the lobby.
+    pub async fn seat_from_lobby(
+        &self,
+        table_id: &str,
+        seat: Direction,
+        sub: &str,
+    ) -> Result<Vec<Arc<Room>>, String> {
+        let room = self
+            .room_by_id(table_id)
+            .await
+            .ok_or_else(|| format!("unknown table {table_id}"))?;
+        let _seat_guard = self.seating.lock().await;
+        let Some(person) = self.kibitzers.lock().await.remove(sub) else {
+            return Err("they're no longer in the lobby".into());
+        };
+        let displaced = {
+            let mut inner = room.state.lock().await;
+            let displaced = inner.vacate(seat);
+            inner.try_seat(seat, sub, &person.name);
+            displaced
+        };
+        if let Some(d) = displaced {
+            if d.connected && self.seats_of(&d.sub).await.is_empty() {
+                self.add_lobby(&d.sub, &d.name, Some(room.id.clone()), true)
+                    .await;
+            }
+        }
+        Ok(vec![room])
     }
 
     /// Uninvite/kick: remove a person from the table ENTIRELY (distinct from
@@ -2590,6 +2670,96 @@ mod tests {
         s.set_seat_hot(SeatHot::AsDealt).await;
         assert_eq!(hot_at(&t1).await, West);
         assert_eq!(t1.state.lock().await.rotation, 0);
+    }
+
+    #[tokio::test]
+    async fn a_board_stays_put_while_its_hot_seat_is_away() {
+        let s = session(
+            SessionKind::TeacherSet,
+            SeatPolicy::OnePerSeat(vec![South, North]),
+            1,
+        );
+        s.load_boards(lead_lesson(), None, None).await.unwrap();
+        s.place("g1", "Ann").await;
+        s.place("g2", "Ben").await;
+        let room = room_at(&s, 0).await;
+        let deal = || async { room.state.lock().await.deal_no };
+        let (hot, before) = {
+            let inner = room.state.lock().await;
+            (inner.table.board.hot_seat.seat, inner.deal_no)
+        };
+        let sub = if hot == South { "g1" } else { "g2" };
+        room.state.lock().await.set_away(sub, true);
+        s.place(sub, "Back after a reload").await;
+        s.seats_changed(&room).await;
+        assert_eq!(deal().await, before);
+        // the next board's hot seat goes to whoever is there
+        s.goto_board(2).await;
+        let inner = room.state.lock().await;
+        assert_eq!(inner.people(), [inner.table.board.hot_seat.seat]);
+    }
+
+    #[tokio::test]
+    async fn students_move_between_tables_and_the_lobby() {
+        let s = session(
+            SessionKind::TeacherSet,
+            SeatPolicy::OnePerSeat(vec![South]),
+            2,
+        );
+        s.load_boards(lead_lesson(), None, None).await.unwrap();
+        s.place("g1", "Ann").await;
+        s.place("g2", "Ben").await;
+        let (t1, t2) = (room_at(&s, 0).await, room_at(&s, 1).await);
+        let who = |room: Arc<Room>| async move {
+            let inner = room.state.lock().await;
+            let mut v: Vec<(char, String)> = inner
+                .seats
+                .iter()
+                .map(|(d, o)| (d.to_char(), o.name.clone()))
+                .collect();
+            v.sort();
+            (v, inner.no_bot.len())
+        };
+        let at = |v: &[(char, &str)]| -> (Vec<(char, String)>, usize) {
+            (v.iter().map(|(d, n)| (*d, n.to_string())).collect(), 0)
+        };
+        // Ann joins Ben's table; a bot takes her old seat (not an open chair).
+        let changed = s
+            .move_seat(("s1-t1", South), ("s1-t2", North))
+            .await
+            .unwrap();
+        assert_eq!(changed.len(), 2);
+        assert_eq!(who(t1.clone()).await, at(&[]));
+        assert_eq!(who(t2.clone()).await, at(&[('N', "Ann"), ('S', "Ben")]));
+        // Within a table, onto someone: they change places.
+        s.move_seat(("s1-t2", North), ("s1-t2", South))
+            .await
+            .unwrap();
+        assert_eq!(who(t2.clone()).await, at(&[('N', "Ben"), ('S', "Ann")]));
+        // Across tables, onto someone: they change places too.
+        s.move_seat(("s1-t2", North), ("s1-t1", West))
+            .await
+            .unwrap();
+        s.move_seat(("s1-t2", South), ("s1-t1", West))
+            .await
+            .unwrap();
+        assert_eq!(who(t1.clone()).await, at(&[('W', "Ann")]));
+        assert_eq!(who(t2.clone()).await, at(&[('S', "Ben")]));
+        // Nobody there, or no such table: refused, and nobody is lost.
+        assert!(s
+            .move_seat(("s1-t1", South), ("s1-t2", East))
+            .await
+            .is_err());
+        assert!(s.move_seat(("s1-t1", West), ("s1-t9", East)).await.is_err());
+        assert_eq!(who(t1.clone()).await, at(&[('W', "Ann")]));
+        // Cal is in the lobby: seated by sub, sending Ben to the lobby.
+        s.add_lobby("g3", "Cal", None, false).await;
+        s.seat_from_lobby("s1-t2", South, "g3").await.unwrap();
+        assert_eq!(who(t2.clone()).await, at(&[('S', "Cal")]));
+        let kib = s.kibitzers.lock().await;
+        assert_eq!(kib.keys().collect::<Vec<_>>(), ["g2"]);
+        drop(kib);
+        assert!(s.seat_from_lobby("s1-t2", North, "g3").await.is_err());
     }
 
     #[tokio::test]
