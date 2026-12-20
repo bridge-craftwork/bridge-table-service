@@ -13,6 +13,7 @@ mod db;
 mod dealer;
 mod display;
 mod engine;
+mod hot_seat;
 mod observability;
 mod rooms;
 mod routes;

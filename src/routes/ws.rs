@@ -26,6 +26,10 @@
 //!                    {"t":"boot","table"?:ID,"seat":"S"}  (vacate alias) |
 //!                    {"t":"kick","token":TOKEN}  (remove a person entirely) |
 //!                    {"t":"set_pass_sides","sides":["NS","EW"]}  (PassBot) |
+//!                    {"t":"seat_hot","seat":"as-dealt"|"auto"|"N"|"E"|"S"|"W"|
+//!                        "NS"|"EW"}  (where each board's hot seat goes; the
+//!                        lobby frame reports it, with each table's `rotation`
+//!                        and `hot_seat`; see hot_seat.rs) |
 //!                    {"t":"force_advance","table":ID} |
 //!                    {"t":"claim_ruling","table"?:ID,"seat":"S","tricks":N,
 //!                        "plays_seen":K}  (teacher-directed claim, unchecked) |
@@ -419,6 +423,7 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
                     let ev = seats_event(&room, &inner);
                     drop(inner);
                     room.broadcast(ev);
+                    session.seats_changed(&room).await;
                     session.notify_recheck();
                     break; // then close; the disconnect path below drops the connection
                 }
@@ -1025,6 +1030,7 @@ fn is_host_control(v: &Value) -> bool {
             | Some("set_seat_policy")
             | Some("set_bot_mode")
             | Some("set_board_mode")
+            | Some("seat_hot")
             | Some("pause_bots")
             | Some("assign_seat")
             | Some("boot")
@@ -1111,6 +1117,14 @@ async fn handle_teacher_msg(
             }
             None
         }
+        // Where each board's hot seat (the lesson's hand) goes: see hot_seat.rs.
+        Some("seat_hot") => {
+            let Some(to) = v["seat"].as_str().and_then(crate::hot_seat::SeatHot::parse) else {
+                return Some(err_msg("bad_seat", "seat_hot.seat missing or invalid"));
+            };
+            session.set_seat_hot(to).await;
+            None
+        }
         Some("goto_board") => {
             let Some(n) = v["index"].as_u64() else {
                 return Some(err_msg("bad_index", "goto_board.index missing"));
@@ -1192,6 +1206,7 @@ async fn handle_teacher_msg(
                 let ev = seats_event(&room, &inner);
                 drop(inner);
                 room.broadcast(ev);
+                session.seats_changed(&room).await;
                 crate::bots::kick(room.clone());
             }
             broadcast_roster(session).await;
@@ -1271,6 +1286,7 @@ async fn handle_teacher_msg(
                         let ev = seats_event(&room, &inner);
                         drop(inner);
                         room.broadcast(ev);
+                        session.seats_changed(&room).await;
                         // A filled/bot seat may unblock the table; an empty seat
                         // pauses it (the driver no-ops on an empty seat).
                         crate::bots::kick(room.clone());
@@ -1295,6 +1311,7 @@ async fn handle_teacher_msg(
                         let ev = seats_event(&room, &inner);
                         drop(inner);
                         room.broadcast(ev);
+                        session.seats_changed(&room).await;
                         crate::bots::kick(room.clone());
                     }
                     broadcast_roster(session).await;
@@ -1657,6 +1674,7 @@ async fn handle_client_msg(
                 call: call.clone(),
             }) {
                 Ok(seq) => {
+                    inner.human_acted = true;
                     let ev = json!({
                         "t": "event",
                         "table_id": room.id,
@@ -1725,6 +1743,7 @@ async fn handle_client_msg(
                 card,
             }) {
                 Ok(seq) => {
+                    inner.human_acted = true;
                     let f = inner.table.fold();
                     // A trick just completed iff this play was a trick's 4th
                     // card: the current trick is now empty (or play is done).

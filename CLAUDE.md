@@ -48,3 +48,12 @@ All located at `/Volumes/Express2T/Development/GitHub/`:
 - `../bridge-encodings` — hand/board encodings (same arrangement)
 - `../bridge-rulebot` — deterministic rule-based cardplay bot (same arrangement)
 - `../Bridge-Classroom` — frontend client
+
+## Roadmap
+
+The roadmap for the teacher classroom work is `~/Library/Mobile Documents/com~apple~CloudDocs/Claude Roadmaps/bridge-classroom/tasks.toml` (schema and rules: `~/Library/Mobile Documents/com~apple~CloudDocs/Claude Roadmaps/README.md`);
+your tasks there have owner `tables`. Update it when a task starts, finishes, slips
+or blocks; add a line to `worklog.jsonl` beside it when something finishes; then run
+`~/bin/rusty-gantt`. Name PRs as `bts #N`. Questions and approvals for Rick go
+in `[[hold]]` entries. The Stop hook `~/bin/roadmap-check --hook` lists drift and
+blocks a stop once per new finding: fix what it lists before finishing.

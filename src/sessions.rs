@@ -51,8 +51,9 @@ use bridge_types::Direction;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex};
 
+use crate::hot_seat::SeatHot;
 use crate::rooms::Room;
-use crate::table::{BoardSetup, TableState};
+use crate::table::BoardSetup;
 
 /// Session-channel marker: lobby-relevant state changed; teacher
 /// connections rebuild and resend their lobby frame. Never sent to clients.
@@ -230,6 +231,7 @@ pub fn parse_boards(pbn: &str) -> Result<Vec<BoardSetup>, String> {
             deal: b.deal.clone(),
             play_line: crate::table::PlayLine::from_sequence(b.play.as_ref()),
             script_auction: crate::table::ScriptAuction::from_board(b, dealer),
+            hot_seat: crate::hot_seat::HotSeat::of_board(b, dealer),
         });
     }
     if out.is_empty() {
@@ -337,6 +339,9 @@ pub struct Session {
     /// Session default for `RoomInner::file_lead` (the file's opening lead is
     /// played for whoever leads); new tables inherit it.
     file_lead: std::sync::atomic::AtomicBool,
+    /// Where each board's hot seat goes (see hot_seat.rs). Class sessions start
+    /// on Auto, which turns only boards that name a student's hand.
+    seat_hot: std::sync::Mutex<SeatHot>,
     /// Teacher pause: bots stop acting until resumed (Shark "Stop play").
     bots_paused: std::sync::atomic::AtomicBool,
     /// The loaded set + label + lockstep pointer. Swappable at runtime
@@ -433,6 +438,10 @@ impl Session {
                     crate::rooms::BoardMode::default() as u8
                 ),
                 file_lead: std::sync::atomic::AtomicBool::new(false),
+                seat_hot: std::sync::Mutex::new(match kind {
+                    SessionKind::TeacherSet => SeatHot::Auto,
+                    SessionKind::Adhoc => SeatHot::AsDealt,
+                }),
                 bots_paused: std::sync::atomic::AtomicBool::new(false),
                 deck: Mutex::new(Deck {
                     boards: Arc::new(boards),
@@ -484,12 +493,11 @@ impl Session {
     /// current board (placeholder while idle) and kicks its bots.
     pub async fn add_room(&self) -> Arc<Room> {
         let n = self.next_table_no.fetch_add(1, Ordering::SeqCst) + 1;
-        let board = {
+        let (index, board) = {
             let d = self.deck.lock().await;
-            if d.boards.is_empty() {
-                crate::rooms::placeholder_board()
-            } else {
-                d.boards[d.index].clone()
+            match d.boards.get(d.index) {
+                Some(b) => (d.index, b.clone()),
+                None => (0, crate::rooms::placeholder_board()),
             }
         };
         let grace = if matches!(self.kind, SessionKind::Adhoc) {
@@ -499,7 +507,7 @@ impl Session {
         };
         let room = Room::new(
             format!("{}-t{}", self.id, n),
-            board,
+            board.clone(),
             Some(self.weak_self.clone()),
             grace,
         );
@@ -509,6 +517,7 @@ impl Session {
             let mut inner = room.state.lock().await;
             inner.board_mode = self.board_mode();
             inner.file_lead = self.file_lead();
+            inner.deal(index, &board, self.seat_hot());
         }
         self.rooms.write().await.push(room.clone());
         crate::bots::ensure_keepalive(room.clone());
@@ -571,6 +580,75 @@ impl Session {
         }
         self.notify_lobby();
     }
+    pub fn seat_hot(&self) -> SeatHot {
+        *self.seat_hot.lock().unwrap()
+    }
+    /// Change where the hot seat goes. Tables where nobody has bid or played
+    /// yet turn now; the others from their next board.
+    pub async fn set_seat_hot(&self, to: SeatHot) {
+        *self.seat_hot.lock().unwrap() = to;
+        for room in self.rooms_snapshot().await {
+            self.turn_untouched(&room, false).await;
+        }
+        self.notify_lobby();
+    }
+
+    /// The people at `room` changed. On Auto, if nobody has acted on this board
+    /// yet and the hot seat isn't a person's, turn the board to one of them (a
+    /// board is often dealt before the students sit down).
+    pub async fn seats_changed(&self, room: &Arc<Room>) {
+        if self.seat_hot() == SeatHot::Auto {
+            self.turn_untouched(room, true).await;
+        }
+    }
+
+    /// Deal `room`'s board again the way the setting turns it now, unless a
+    /// person has acted on it or it's that way already. `only_if_unmanned`:
+    /// also leave it when a person holds the hot seat.
+    async fn turn_untouched(&self, room: &Arc<Room>, only_if_unmanned: bool) {
+        let boards = self.deck.lock().await.boards.clone();
+        let (index, number) = {
+            let mut inner = room.state.lock().await;
+            let index = inner.board_index;
+            let Some(board) = boards.get(index) else {
+                return; // idle: nothing dealt
+            };
+            let hot = inner.table.board.hot_seat.seat;
+            let people = inner.people();
+            if inner.human_acted
+                || (only_if_unmanned && (people.is_empty() || people.contains(&hot)))
+                || self.seat_hot().rotation(board.hot_seat, &people, index) == inner.rotation
+            {
+                return;
+            }
+            inner.deal(index, board, self.seat_hot());
+            (index, board.number)
+        };
+        self.announce_board(room, index, number).await;
+    }
+
+    /// Tell `room` it has a new board: drop the old auction prediction, send
+    /// `board_advanced` and fresh snapshots, and start the bots.
+    async fn announce_board(&self, room: &Arc<Room>, index: usize, number: u32) {
+        // A new board invalidates the BBA auction prediction.
+        *room.bba_cache.lock().await = None;
+        room.broadcast(
+            json!({
+                "t": "event",
+                "table_id": room.id,
+                "seq": 0,
+                "kind": "board_advanced",
+                "board_no": number,
+                "board_index": index,
+                "forced": true,
+            })
+            .to_string(),
+        );
+        // Snapshots are per-viewer; everyone rebuilds for the new board.
+        room.broadcast_resync();
+        crate::bots::kick(room.clone());
+    }
+
     pub fn board_mode(&self) -> crate::rooms::BoardMode {
         crate::rooms::BoardMode::from_u8(self.board_mode.load(Ordering::SeqCst))
     }
@@ -898,6 +976,14 @@ impl Session {
         name: &str,
         requested: Option<Direction>,
     ) -> Placement {
+        let placed = self.find_place(sub, name, requested).await;
+        if placed.seat.is_some() {
+            self.seats_changed(&placed.room).await;
+        }
+        placed
+    }
+
+    async fn find_place(&self, sub: &str, name: &str, requested: Option<Direction>) -> Placement {
         // Serialize placement: simultaneous arrivals (e.g. spawned test tabs)
         // otherwise race to create tables / grab seats, scattering the fill.
         let _seat_guard = self.seating.lock().await;
@@ -1316,32 +1402,17 @@ impl Session {
         // Snapshot the loaded set (cheap Arc clone) so we never hold the deck
         // lock across a room lock — keeps the module's no-nested-locks rule.
         let boards = self.deck.lock().await.boards.clone();
-        let event = {
+        let next = {
             let mut inner = room.state.lock().await;
             let next = inner.board_index + 1;
             if next >= boards.len() {
                 return false;
             }
-            inner.board_index = next;
-            inner.table = TableState::new(boards[next].clone());
-            json!({
-                "t": "event",
-                "table_id": room.id,
-                "seq": 0,
-                "kind": "board_advanced",
-                "board_no": boards[next].number,
-                "board_index": next,
-                "forced": true,
-            })
-            .to_string()
+            inner.deal(next, &boards[next], self.seat_hot());
+            next
         };
-        // A new board invalidates the BBA auction prediction.
-        *room.bba_cache.lock().await = None;
-        room.broadcast(event);
-        // Snapshots are per-viewer; everyone rebuilds for the new board.
-        room.broadcast_resync();
+        self.announce_board(room, next, boards[next].number).await;
         self.notify_lobby();
-        crate::bots::kick(room.clone());
         true
     }
 
@@ -1413,27 +1484,9 @@ impl Session {
             (idx, d.boards[idx].clone())
         };
         for room in self.rooms_snapshot().await {
-            let room = &room;
-            {
-                let mut inner = room.state.lock().await;
-                inner.board_index = idx;
-                inner.table = TableState::new(board.clone());
-            }
-            *room.bba_cache.lock().await = None;
-            room.broadcast(
-                json!({
-                    "t": "event",
-                    "table_id": room.id,
-                    "seq": 0,
-                    "kind": "board_advanced",
-                    "board_no": board.number,
-                    "board_index": idx,
-                    "forced": true,
-                })
-                .to_string(),
-            );
-            room.broadcast_resync();
-            crate::bots::kick(room.clone());
+            let hot = self.seat_hot();
+            room.state.lock().await.deal(idx, &board, hot);
+            self.announce_board(&room, idx, board.number).await;
         }
         self.notify_lobby();
         idx + 1
@@ -1490,6 +1543,11 @@ impl Session {
                 "table_id": room.id,
                 "board_no": inner.table.board.number,
                 "board_index": inner.board_index,
+                // Seats this table's board is turned from the file, clockwise,
+                // and where the lesson's hand sits now (null: the file names none).
+                "rotation": inner.rotation,
+                "hot_seat": inner.table.board.hot_seat.marked
+                    .then(|| inner.table.board.hot_seat.seat.to_char().to_string()),
                 "phase": match f.phase {
                     crate::table::Phase::Bidding => "bidding",
                     crate::table::Phase::Play => "play",
@@ -1562,6 +1620,7 @@ impl Session {
             "bot_mode": self.bot_mode().as_str(),
             "board_mode": self.board_mode().as_str(),
             "file_lead": self.file_lead(),
+            "seat_hot": self.seat_hot().as_str(),
             "bots_paused": self.bots_paused(),
             "boards": {
                 "total": total,
@@ -2450,6 +2509,112 @@ mod tests {
             )
             .await;
         assert!(err.is_err(), "cannot reserve an occupied seat");
+    }
+
+    /// Four boards about West's opening lead against 1NT.
+    fn lead_lesson() -> Vec<BoardSetup> {
+        let pbn: String = (1..=4)
+            .map(|n| {
+                format!(
+                    "[Board \"{n}\"]\n[Dealer \"S\"]\n[Vulnerable \"NS\"]\n[Student \"W\"]\n[Deal \"N:K843.T542.J6.863 AQJ7.K.Q75.AT942 962.AJ7.KT82.J75 T5.Q9863.A943.KQ\"]\n[Declarer \"S\"]\n[Contract \"1NT\"]\n[Auction \"S\"]\n1NT Pass Pass Pass\n[Play \"W\"]\nH6 - - -\n\n"
+                )
+            })
+            .collect();
+        parse_boards(&pbn).unwrap()
+    }
+    async fn hot_at(room: &Arc<Room>) -> Direction {
+        room.state.lock().await.table.board.hot_seat.seat
+    }
+
+    #[tokio::test]
+    async fn auto_gives_the_hot_seat_to_the_people_at_each_table() {
+        let s = session(
+            SessionKind::TeacherSet,
+            SeatPolicy::OnePerSeat(vec![South]),
+            2,
+        );
+        assert_eq!(s.seat_hot(), SeatHot::Auto, "class sessions start on Auto");
+        s.load_boards(lead_lesson(), None, None).await.unwrap();
+        // Dealt before anyone sits: as the file has it.
+        let (t1, t2) = (room_at(&s, 0).await, room_at(&s, 1).await);
+        assert_eq!(hot_at(&t1).await, West);
+        // Ann sits: the untouched board turns so West's hand is hers, and the
+        // dealer, vulnerability, auction and play line turn with it.
+        s.place("g1", "Ann").await;
+        {
+            let inner = t1.state.lock().await;
+            let b = &inner.table.board;
+            assert_eq!((inner.rotation, b.hot_seat.seat), (3, South));
+            assert_eq!(b.dealer, East);
+            assert_eq!(b.vulnerable.to_pbn(), "EW");
+            assert_eq!(b.deal.hand(South).to_pbn(), "T5.Q9863.A943.KQ");
+            let lead = b.play_line.as_ref().unwrap().card_for(South, 0).unwrap();
+            assert_eq!((lead.suit.to_char(), lead.rank.to_char()), ('H', '6'));
+            assert_eq!(b.script_auction.as_ref().unwrap().calls.len(), 4);
+        }
+        assert_eq!(hot_at(&t2).await, West, "nobody at table 2 yet");
+        // A partner joins: they take turns from the next board; this board
+        // stays with Ann, who already has the hot seat.
+        assert!(t1.state.lock().await.try_seat(North, "g2", "Ben"));
+        s.seats_changed(&t1).await;
+        assert_eq!(hot_at(&t1).await, South);
+        s.next_board().await;
+        assert_eq!(hot_at(&t1).await, South, "board 2: the second of N, S");
+        s.next_board().await;
+        assert_eq!(hot_at(&t1).await, North);
+        // Going back deals it the same way again.
+        s.prev_board().await;
+        assert_eq!(hot_at(&t1).await, South);
+        let lobby: Value = serde_json::from_str(&s.lobby_json().await).unwrap();
+        assert_eq!(lobby["seat_hot"], "auto");
+        assert_eq!(lobby["tables"][0]["rotation"], 3);
+        assert_eq!(lobby["tables"][0]["hot_seat"], "S");
+    }
+
+    #[tokio::test]
+    async fn a_board_someone_has_bid_on_does_not_turn() {
+        let s = session(SessionKind::TeacherSet, SeatPolicy::Manual, 2);
+        s.load_boards(lead_lesson(), None, None).await.unwrap();
+        let (t1, t2) = (room_at(&s, 0).await, room_at(&s, 1).await);
+        t1.state.lock().await.human_acted = true;
+        s.set_seat_hot(SeatHot::Seat(North)).await;
+        assert_eq!(hot_at(&t1).await, West, "in progress: left alone");
+        assert_eq!(hot_at(&t2).await, North, "untouched: turned now");
+        s.next_board().await;
+        assert_eq!(hot_at(&t1).await, North);
+        // One table moved on by itself turns too.
+        s.set_seat_hot(SeatHot::parse("EW").unwrap()).await;
+        assert_eq!(hot_at(&t1).await, West, "board 2 of E/W");
+        assert!(s.advance(&t1).await);
+        assert_eq!(hot_at(&t1).await, East);
+        s.set_seat_hot(SeatHot::AsDealt).await;
+        assert_eq!(hot_at(&t1).await, West);
+        assert_eq!(t1.state.lock().await.rotation, 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_table_joins_on_the_class_board() {
+        let s = session(
+            SessionKind::TeacherSet,
+            SeatPolicy::OnePerSeat(vec![South]),
+            1,
+        );
+        s.load_boards(lead_lesson(), None, None).await.unwrap();
+        s.goto_board(3).await;
+        s.place("g1", "Ann").await;
+        let p = s.place("g2", "Ben").await; // a table made for Ben
+        let inner = p.room.state.lock().await;
+        assert_eq!(inner.board_index, 2);
+        assert_eq!(inner.table.board.number, 3);
+        assert_eq!(inner.table.board.hot_seat.seat, South);
+    }
+
+    #[tokio::test]
+    async fn friends_tables_stay_as_dealt() {
+        let s = session(SessionKind::Adhoc, SeatPolicy::FirstFree, 1);
+        s.load_boards(lead_lesson(), None, None).await.unwrap();
+        s.place("g1", "Ann").await;
+        assert_eq!(hot_at(&room_at(&s, 0).await).await, West);
     }
 
     #[tokio::test]
