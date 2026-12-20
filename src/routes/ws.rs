@@ -16,7 +16,10 @@
 //!                        (the claimer's side takes N of the tricks still to
 //!                        play; K = cards played when the client checked it,
 //!                        refused as `claim_stale` if the table differs; see
-//!                        claims.rs);
+//!                        claims.rs) |
+//!                    {"t":"away","on":bool}  (the sender steps away: they keep
+//!                        their seats, marked "away" in `seats`, and a bot plays
+//!                        them until "on":false);
 //!                    host only: {"t":"open_boards","count":N} |
 //!                    seat/token-addressed seat control (friends-table model):
 //!                    {"t":"assign_seat","table"?:ID,"seat":"S"|null,
@@ -1623,6 +1626,24 @@ async fn handle_client_msg(
         | Some("kick")
         | Some("set_pass_sides") => Some(err_msg("not_host", "seat management is host-only")),
         Some("claim_ruling") => Some(err_msg("not_host", "claim rulings are host-only")),
+        // Stepping away: the seat stays theirs, a bot plays it until they're back.
+        Some("away") => {
+            let on = v["on"].as_bool().unwrap_or(true);
+            let mut inner = room.state.lock().await;
+            if !inner.set_away(&ticket.sub, on) {
+                return None;
+            }
+            let ev = seats_event(room, &inner);
+            drop(inner);
+            room.broadcast(ev);
+            if let (false, Some(session)) = (on, session) {
+                // back on a board nobody has touched: the hot seat may be theirs
+                session.seats_changed(room).await;
+            }
+            room.notify_session_lobby();
+            crate::bots::kick(room.clone());
+            None
+        }
         Some("claim") => {
             if seats.is_empty() {
                 return Some(err_msg("not_seated", "kibitzers cannot claim"));

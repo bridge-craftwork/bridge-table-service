@@ -615,8 +615,11 @@ impl Session {
             };
             let hot = inner.table.board.hot_seat.seat;
             let people = inner.people();
+            // Someone who stepped away still holds their seat: their table
+            // mates keep the hands they're looking at.
+            let held = people.contains(&hot) || inner.seats.get(&hot).is_some_and(|occ| occ.away);
             if inner.human_acted
-                || (only_if_unmanned && (people.is_empty() || people.contains(&hot)))
+                || (only_if_unmanned && (people.is_empty() || held))
                 || self.seat_hot().rotation(board.hot_seat, &people, index) == inner.rotation
             {
                 return;
@@ -1318,6 +1321,7 @@ impl Session {
                             name: name.clone(),
                             connected: true,
                             disconnected_at: None,
+                            away: false,
                         },
                     );
                     d
@@ -2666,6 +2670,33 @@ mod tests {
         s.set_seat_hot(SeatHot::AsDealt).await;
         assert_eq!(hot_at(&t1).await, West);
         assert_eq!(t1.state.lock().await.rotation, 0);
+    }
+
+    #[tokio::test]
+    async fn a_board_stays_put_while_its_hot_seat_is_away() {
+        let s = session(
+            SessionKind::TeacherSet,
+            SeatPolicy::OnePerSeat(vec![South, North]),
+            1,
+        );
+        s.load_boards(lead_lesson(), None, None).await.unwrap();
+        s.place("g1", "Ann").await;
+        s.place("g2", "Ben").await;
+        let room = room_at(&s, 0).await;
+        let deal = || async { room.state.lock().await.deal_no };
+        let (hot, before) = {
+            let inner = room.state.lock().await;
+            (inner.table.board.hot_seat.seat, inner.deal_no)
+        };
+        let sub = if hot == South { "g1" } else { "g2" };
+        room.state.lock().await.set_away(sub, true);
+        s.place(sub, "Back after a reload").await;
+        s.seats_changed(&room).await;
+        assert_eq!(deal().await, before);
+        // the next board's hot seat goes to whoever is there
+        s.goto_board(2).await;
+        let inner = room.state.lock().await;
+        assert_eq!(inner.people(), [inner.table.board.hot_seat.seat]);
     }
 
     #[tokio::test]

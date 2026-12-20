@@ -178,6 +178,9 @@ pub struct Occupant {
     /// When the occupant's socket dropped (None while connected). Drives
     /// the bot-takeover grace periods above.
     pub disconnected_at: Option<Instant>,
+    /// They stepped away ({"t":"away"}): the seat stays theirs and a bot plays
+    /// it, at once, until they say they're back. Survives a reconnect.
+    pub away: bool,
 }
 
 /// A seat held for an invited friend (friendship Phase 4) until they redeem it
@@ -387,6 +390,7 @@ impl RoomInner {
                     name: name.to_string(),
                     connected: true,
                     disconnected_at: None,
+                    away: false,
                 });
                 self.no_bot.remove(&seat); // occupied → no longer an open seat
                 return Some(seat);
@@ -405,6 +409,7 @@ impl RoomInner {
                 name: name.to_string(),
                 connected: true,
                 disconnected_at: None,
+                away: false,
             },
         )
     }
@@ -503,6 +508,17 @@ impl RoomInner {
         self.seats.remove(&seat)
     }
 
+    /// `sub` stepped away from the table (a bot plays their seats) or came
+    /// back. Returns whether anything changed.
+    pub fn set_away(&mut self, sub: &str, away: bool) -> bool {
+        let mut changed = false;
+        for occ in self.seats.values_mut().filter(|o| o.sub == sub) {
+            changed |= occ.away != away;
+            occ.away = away;
+        }
+        changed
+    }
+
     pub fn mark_disconnected(&mut self, sub: &str) {
         for occ in self.seats.values_mut() {
             if occ.sub == sub {
@@ -596,6 +612,9 @@ impl RoomInner {
             // pauses on its turn until someone sits.
             return !self.no_bot.contains(&seat);
         };
+        if occ.away {
+            return true;
+        }
         if occ.connected {
             return false;
         }
@@ -617,6 +636,7 @@ impl RoomInner {
                     "kind": "human",
                     "name": o.name,
                     "connected": o.connected,
+                    "away": o.away,
                 }),
                 // Held for an invited friend until they redeem it (a bot fills it
                 // meanwhile). Checked before the bot/empty fallthrough.
@@ -1062,6 +1082,34 @@ mod tests {
         let now = Instant::now();
         assert!(inner.seat_bot_controlled(Direction::South, true, now));
         assert!(inner.seat_bot_controlled(Direction::South, false, now));
+    }
+
+    #[test]
+    fn a_bot_plays_for_someone_who_stepped_away() {
+        use Direction::*;
+        let room = Room::new_for_test("t");
+        let mut inner = room.state.try_lock().unwrap();
+        inner.try_seat(South, "u1", "Ana");
+        inner.try_seat(North, "u2", "Ben");
+        let now = Instant::now();
+        assert!(inner.set_away("u1", true));
+        assert!(!inner.set_away("u1", true), "already away");
+        assert!(inner.seat_bot_controlled(South, true, now));
+        assert!(!inner.seat_bot_controlled(North, true, now));
+        assert_eq!(inner.people(), [North]);
+        // their partner plays the hand if they were declaring
+        assert_eq!(inner.declarer_side_controller(South, true, now), North);
+        let seats = inner.seats_json();
+        assert_eq!(seats["S"]["name"], "Ana");
+        assert_eq!(seats["S"]["away"], true);
+        assert_eq!(seats["N"]["away"], false);
+        // a dropped connection doesn't bring them back; saying so does
+        inner.mark_disconnected("u1");
+        assert_eq!(inner.seat_or_rebind("u1", "Ana"), Some(South));
+        assert!(inner.seat_bot_controlled(South, true, now));
+        assert!(inner.set_away("u1", false));
+        assert!(!inner.seat_bot_controlled(South, true, now));
+        assert!(!inner.set_away("nobody", true));
     }
 
     #[test]
