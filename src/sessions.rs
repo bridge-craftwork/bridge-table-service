@@ -953,6 +953,15 @@ impl Session {
     }
 
     /// The ticket subject behind a roster token.
+    /// Who holds `seat` at table `table_id` (a person, not a bot): their sub.
+    /// The console addresses a seated student's peek this way; its lobby frame
+    /// carries table and seat but no subs.
+    pub async fn sub_at_seat(&self, table_id: &str, seat: Direction) -> Option<String> {
+        let room = self.room_by_id(table_id).await?;
+        let inner = room.state.lock().await;
+        inner.seats.get(&seat).map(|occ| occ.sub.clone())
+    }
+
     pub async fn sub_of_token(&self, token: &str) -> Option<String> {
         self.connections
             .lock()
@@ -3569,5 +3578,20 @@ mod tests {
         assert_eq!(notices.recv().await.unwrap(), format!("{PEEK}{id}:u1"));
         assert!(s.accept_peek_shot(&id, "u1"));
         assert_eq!(s.sub_of_token("a").await.as_deref(), Some("u1"));
+    }
+
+    #[tokio::test]
+    async fn a_seated_students_sub_is_found_by_table_and_seat() {
+        let s = session(
+            SessionKind::TeacherSet,
+            SeatPolicy::OnePerSeat(vec![South]),
+            2,
+        );
+        s.place("g1", "Ann").await;
+        s.place("g2", "Ben").await;
+        assert_eq!(s.sub_at_seat("s1-t1", South).await.as_deref(), Some("g1"));
+        assert_eq!(s.sub_at_seat("s1-t2", South).await.as_deref(), Some("g2"));
+        assert_eq!(s.sub_at_seat("s1-t1", North).await, None, "a bot's seat");
+        assert_eq!(s.sub_at_seat("s1-t9", South).await, None, "no such table");
     }
 }

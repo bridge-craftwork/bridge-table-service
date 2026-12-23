@@ -88,9 +88,11 @@
 //!                        {"t":"event","kind":"table_removed","table_id":ID}
 //!                        then a new welcome + snapshot for their new table.
 //!                        The last table can't be removed: error `rejected`) |
+//!                    {"t":"peek","table":ID,"seat":"N"} |
 //!                    {"t":"peek","token":TOKEN} | {"t":"peek","sub":SUB}
-//!                        (a picture of a student's screen: TOKEN from the
-//!                        roster, or SUB from the lobby's kibitzers. Replies
+//!                        (a picture of a student's screen: whoever sits at
+//!                        that seat, TOKEN from the roster, or SUB from the
+//!                        lobby's kibitzers. Replies
 //!                        {"t":"peek_sent","id":ID,"sub":SUB,"token":TOKEN|null};
 //!                        every connection of that student, seated or in the
 //!                        lobby, gets {"t":"peek","id":ID}; the answer comes
@@ -1432,11 +1434,22 @@ async fn handle_teacher_msg(
         }
         // A picture of a student's screen: the student's browser takes it and
         // sends `peek_shot`, which comes back to the console only.
-        //   {t:"peek", token} (a roster token) or {t:"peek", sub} (the lobby's)
+        //   {t:"peek", table, seat} (whoever sits there), {t:"peek", token}
+        //   (a roster token) or {t:"peek", sub} (the lobby's)
         Some("peek") => {
-            let sub = match (v["token"].as_str(), v["sub"].as_str()) {
-                (Some(tok), _) => session.sub_of_token(tok).await,
-                (None, Some(sub)) => Some(sub.to_string()),
+            let at = v["seat"]
+                .as_str()
+                .and_then(|s| s.chars().next())
+                .and_then(Direction::from_char);
+            let sub = match (
+                v["table"].as_str(),
+                at,
+                v["token"].as_str(),
+                v["sub"].as_str(),
+            ) {
+                (Some(table), Some(seat), _, _) => session.sub_at_seat(table, seat).await,
+                (_, _, Some(tok), _) => session.sub_of_token(tok).await,
+                (_, _, None, Some(sub)) => Some(sub.to_string()),
                 _ => None,
             };
             let Some(sub) = sub else {
