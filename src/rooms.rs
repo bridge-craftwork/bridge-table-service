@@ -222,6 +222,9 @@ pub struct Room {
     /// so removing a session from the registry actually frees it; used to
     /// push lobby refreshes to the teacher after any table change.
     pub session: Option<Weak<Session>>,
+    /// The teacher removed this table (`Session::remove_table`). Its keepalive
+    /// loop exits and `bots::kick` does nothing from then on.
+    pub closed: std::sync::atomic::AtomicBool,
 }
 
 pub struct RoomInner {
@@ -262,6 +265,10 @@ pub struct RoomInner {
     /// For BBO-style bidding practice where you don't want the opponents
     /// getting creative. Human seats bid normally regardless.
     pub pass_sides: HashSet<Side>,
+    /// When the last trick finished: (completed tricks at the time, instant).
+    /// No bot leads the next trick until `bots::TRICK_VIEW` has passed, so
+    /// everyone sees the finished trick (whoever played its last card).
+    pub trick_done_at: Option<(usize, Instant)>,
 }
 
 impl Room {
@@ -287,6 +294,7 @@ impl Room {
                 no_bot: HashSet::new(),
                 reservations: HashMap::new(),
                 pass_sides: HashSet::new(),
+                trick_done_at: None,
             }),
             events,
             bot_running: std::sync::atomic::AtomicBool::new(false),
@@ -294,7 +302,13 @@ impl Room {
             bot_mode_raw: std::sync::atomic::AtomicU8::new(BotMode::Rules as u8),
             bba_cache: Mutex::new(None),
             session,
+            closed: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// True once the teacher has removed this table.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The owning session, if this room belongs to one (and it's alive).
@@ -350,6 +364,31 @@ impl RoomInner {
         self.table = TableState::new(turned);
         self.human_acted = false;
         self.deal_no += 1;
+        self.trick_done_at = None;
+    }
+
+    /// Apply a bid, play or claim to the table, noting when a play finishes a
+    /// trick (`trick_done_at`). Every call and card goes through here.
+    pub fn apply(&mut self, action: crate::table::Action) -> Result<usize, String> {
+        let is_play = matches!(action, crate::table::Action::Play { .. });
+        let seq = self.table.apply(action)?;
+        if is_play {
+            let f = self.table.fold();
+            let trick_done = f
+                .current_trick
+                .as_ref()
+                .is_none_or(|(_, plays)| plays.is_empty());
+            if trick_done && !f.completed_tricks.is_empty() {
+                self.trick_done_at = Some((f.completed_tricks.len(), Instant::now()));
+            }
+        }
+        Ok(seq)
+    }
+
+    /// A person holds a seat here: connected, or stepped away (they'll be
+    /// back). A table without one has nobody to play for, so its bots rest.
+    pub fn has_people(&self) -> bool {
+        self.seats.values().any(|o| o.connected || o.away)
     }
 
     /// The seats people are playing (a student gone past the bot-takeover
@@ -939,6 +978,7 @@ mod tests {
             no_bot: HashSet::new(),
             reservations: HashMap::new(),
             pass_sides: HashSet::new(),
+            trick_done_at: None,
         };
         // N, S, W, E: with the owner pinned to South by place_seat, the first arrival
         // lands at North — partnering the host rather than opposing them.
@@ -1012,6 +1052,7 @@ mod tests {
             no_bot: HashSet::new(),
             reservations: HashMap::new(),
             pass_sides: HashSet::new(),
+            trick_done_at: None,
         };
         // Seat EXPLICITLY (S, W, N, E) rather than through seat_or_rebind. These tests
         // are about takeover/grace/bot-control at a given seat, not about arrival

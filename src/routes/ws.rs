@@ -19,7 +19,15 @@
 //!                        claims.rs) |
 //!                    {"t":"away","on":bool}  (the sender steps away: they keep
 //!                        their seats, marked "away" in `seats`, and a bot plays
-//!                        them until "on":false);
+//!                        them until "on":false) |
+//!                    {"t":"peek_shot","id":ID,"image":"data:image/jpeg;base64,…",
+//!                        "w":N,"h":N,"dpr":N,"ua":"…"}  (the answer to a
+//!                        `peek`: a picture of the page. Passed to the teacher
+//!                        console only, never stored. Refused with
+//!                        `stale_peek` unless ID was sent to this person in the
+//!                        last 60s (3 answers per ID at most), `too_large` over
+//!                        3 MB (the data URL's length), `bad_peek` when it
+//!                        isn't an image data URL);
 //!                    host only: {"t":"open_boards","count":N} |
 //!                    seat/token-addressed seat control (friends-table model):
 //!                    {"t":"assign_seat","table"?:ID,"seat":"S"|null,
@@ -53,8 +61,44 @@
 //!                    dynamic tables + lobby (§Phase 3.2):
 //!                    {"t":"seat_students"} | {"t":"wait_to_seat","on":bool} |
 //!                    {"t":"add_tables","count":N} |
-//!                    {"t":"set_seat_policy","policy":"first_free|one_per_south|
-//!                        two_per_ns|pairs_ns|manual"} |
+//!                    {"t":"set_seat_policy","policy":"first_free|fill_tables|
+//!                        one_per_north|one_per_east|one_per_south|one_per_west|
+//!                        two_per_ns|two_per_ew|pairs_ns|pairs_ew|manual"}
+//!                        (where students sit, for arrivals and the next
+//!                        seat_students / reseat_all; it moves nobody by itself.
+//!                        one_per_X: one student per table, in seat X.
+//!                        two_per_ns|ew: up to two per table on that side,
+//!                        spread out (S at every table before any N; W before
+//!                        E). pairs_ns|ew: partners together (a table's S+N, or
+//!                        W+E, before the next table). fill_tables: S, N, W, E
+//!                        at one table before the next. first_free: S at every
+//!                        table, then W, N, E. The lobby frame's seat_policy
+//!                        echoes the key) |
+//!                    {"t":"reseat_all"}  (every connected seated student, not
+//!                        a host, is seated again under the current policy, in
+//!                        table order then N, E, S, W; stepped-away students
+//!                        stay away, dropped ones keep their seats; tables are
+//!                        added as needed. A changed table whose hand was under
+//!                        way gets the same board dealt fresh (board_advanced
+//!                        + snapshot). Players are rebound as after assign_seat:
+//!                        a new welcome + snapshot) |
+//!                    {"t":"remove_table","table":ID}  (people seated or
+//!                        watching there go to the lobby, waiting, watching the
+//!                        first remaining table; everyone at it gets
+//!                        {"t":"event","kind":"table_removed","table_id":ID}
+//!                        then a new welcome + snapshot for their new table.
+//!                        The last table can't be removed: error `rejected`) |
+//!                    {"t":"peek","token":TOKEN} | {"t":"peek","sub":SUB}
+//!                        (a picture of a student's screen: TOKEN from the
+//!                        roster, or SUB from the lobby's kibitzers. Replies
+//!                        {"t":"peek_sent","id":ID,"sub":SUB,"token":TOKEN|null};
+//!                        every connection of that student, seated or in the
+//!                        lobby, gets {"t":"peek","id":ID}; the answer comes
+//!                        back as {"t":"peek_shot","sub","name","token","id",
+//!                        "image","w","h","dpr","ua"} to the console
+//!                        connections only. Errors: `not_here` (no live
+//!                        student connection), `rate_limited` (that student
+//!                        under 2s ago, or 30 peeks open in the last minute)) |
 //!                    {"t":"set_bot_mode","mode":"rules|real|random|slow"} |
 //!                    {"t":"pause_bots","on":bool}
 //!                    display relay (src/display.rs; anyone, checked there):
@@ -68,6 +112,11 @@
 //!                    "auction_notes" keeps them, index-aligned with
 //!                    "auction", null where no bot explained); {"t":"lobby"…}
 //!                    (teachers, on join and on any session change);
+//!                    {"t":"error","code":"superseded",…} then close: the same
+//!                    person joined again (a reload, another device; a guest
+//!                    is matched by name) and that connection has their seat
+//!                    now — the client must NOT reconnect on this code;
+//!                    {"t":"peek","id":ID} (see peek_shot above);
 //!                    {"t":"display"…} (as sent, stamped with "from" and
 //!                    "at") and {"t":"display_state","items":[…]} on join;
 //!                    {"t":"error"…}; {"t":"ping"}
@@ -80,8 +129,13 @@
 //! round control.
 //!
 //! A player's `welcome` can arrive again mid-connection: when the teacher
-//! reseats them (assign_seat/boot) their connection re-resolves its table
-//! and seat and announces the new binding with a fresh welcome + snapshot.
+//! reseats them (assign_seat/boot/reseat_all/remove_table) their connection
+//! re-resolves its table and seat and announces the new binding with a fresh
+//! welcome + snapshot.
+//!
+//! Bots: no bot leads to trick 2+ until 2s after the previous trick finished
+//! (people may lead at once), and a session table where no person holds a
+//! seat (connected, or stepped away) has its bots rest until someone sits.
 
 use axum::{
     extract::{
@@ -99,7 +153,7 @@ use std::sync::Arc;
 
 use crate::auth::{verify_ticket, Ticket};
 use crate::rooms::{Room, RESYNC};
-use crate::sessions::{Session, RECHECK};
+use crate::sessions::{Session, PEEK, RECHECK, SUPERSEDE};
 use crate::table::Action;
 use crate::SharedState;
 
@@ -252,19 +306,28 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
     let ticket = hello.ticket;
     let token = new_token();
     let is_host = ticket.sub == session.owner_sub || ticket.role == "teacher";
+    // Register this connection so it appears in the roster and the host can
+    // address it by token (place/Sit). Done BEFORE placing: it drops any
+    // older connection of the same person from the registry, so that one's
+    // exit path (`is_registered`) can't mark the seat we're about to take
+    // back as disconnected.
+    session
+        .register_conn(&token, &ticket.sub, &ticket.name, is_host)
+        .await;
     let placement = session
         .place_seat(&ticket.sub, &ticket.name, hello.requested_seat)
         .await;
+    // A rejoin takes the seat back: the person's other connections (an old
+    // tab, another device) close, and so do those of the old guest sub whose
+    // seat a new tab took back by name.
+    session.supersede(&token, &ticket.sub).await;
+    if let Some(old) = &placement.superseded {
+        session.supersede(&token, old).await;
+    }
     let mut room: Arc<Room> = placement.room;
     // A connection may hold MULTIPLE seats (host multi-seat). Arrival binds
     // at most one; RECHECK rebinding recomputes the full set.
     let mut seats: Vec<Direction> = placement.seat.into_iter().collect();
-
-    // Register this connection so it appears in the roster and the host can
-    // address it by token (place/Sit).
-    session
-        .register_conn(&token, &ticket.sub, &ticket.name)
-        .await;
 
     if let Some(mode) = hello.bot_override {
         room.set_bot_mode(mode);
@@ -388,6 +451,26 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
                     }
                     // The host kicked this person off the table entirely.
                     Ok(m) if m.strip_prefix("KICK:").is_some_and(|s| s == ticket.sub) => break,
+                    // This person joined again elsewhere (a reload, another
+                    // device): that connection has the seat now. Say so (the
+                    // client must not reconnect on it) and close.
+                    Ok(m) if m.strip_prefix(SUPERSEDE).and_then(|r| r.split_once(':'))
+                        .is_some_and(|(keep, sub)| sub == ticket.sub && keep != token) => {
+                        let _ = tx.send(Message::Text(err_msg(
+                            "superseded",
+                            "you joined again in another window — this one is closed",
+                        ))).await;
+                        break;
+                    }
+                    // The teacher asks for a picture of this person's screen.
+                    Ok(m) if m.starts_with(PEEK) => {
+                        if let Some((id, sub)) = m[PEEK.len()..].split_once(':') {
+                            if sub == ticket.sub {
+                                let frame = json!({ "t": "peek", "id": id }).to_string();
+                                if tx.send(Message::Text(frame)).await.is_err() { break; }
+                            }
+                        }
+                    }
                     Ok(_) => {} // LOBBY etc.: teacher-only concerns
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => break,
@@ -406,6 +489,12 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
                     let _ = tx.send(Message::Text(err_msg("bad_json", "unparseable message"))).await;
                     continue;
                 };
+                if v["t"].as_str() == Some("peek_shot") {
+                    if let Some(err) = relay_peek_shot(&session, &ticket, &token, &v) {
+                        if tx.send(Message::Text(err)).await.is_err() { break; }
+                    }
+                    continue;
+                }
                 if v["t"].as_str() == Some("display") {
                     let from = crate::display::Sender { is_host, name: &ticket.name, role: &ticket.role, table: Some(&room.id), seats: &seats };
                     if let Some(err) = relay_display(&session, &from, &v, &mut display_limit).await {
@@ -454,6 +543,16 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
     // reconnect rebinds; bots take over after the grace period). A waiter is
     // simply forgotten. Either way the connection leaves the roster's active
     // set (seated → greyed via connected=false; waiter → removed).
+    //
+    // A connection no longer in the registry was superseded (the person
+    // joined again) or kicked: the seat or lobby place is someone else's
+    // business now, so leave it alone.
+    if !session.is_registered(&token).await {
+        broadcast_roster(&session).await;
+        session.notify_lobby();
+        tracing::info!(event = "ws_left", sub = %ticket.sub, room = %room.id, session = %session.id, stale = true, "");
+        return;
+    }
     if session.find_seated(&ticket.sub).await.is_some() {
         session.mark_conn_disconnected(&token).await;
         let mut inner = room.state.lock().await;
@@ -536,6 +635,30 @@ async fn resolve_seats(
 ) -> Rebind {
     let all = session.find_all_seated(&ticket.sub).await;
     if all.is_empty() {
+        if room.is_closed() {
+            // The teacher removed our table: watch the one the lobby put us
+            // at (or the first).
+            let watch = session
+                .kibitzers
+                .lock()
+                .await
+                .get(&ticket.sub)
+                .and_then(|k| k.room_id.clone());
+            let target = match watch {
+                Some(id) => session.room_by_id(&id).await,
+                None => None,
+            };
+            let target = match target {
+                Some(r) => Some(r),
+                None => session.rooms_snapshot().await.first().cloned(),
+            };
+            if let Some(target) = target {
+                *room = target;
+                *room_events = room.events.subscribe();
+            }
+            seats.clear();
+            return Rebind::Changed;
+        }
         if seats.is_empty() {
             return Rebind::Unchanged; // still the same waiter
         }
@@ -588,7 +711,7 @@ async fn handle_teacher(
     // The host is a live connection in the roster too (unseated → empty
     // seats), so it can Sit itself by its own token.
     session
-        .register_conn(&token, &ticket.sub, &ticket.name)
+        .register_conn(&token, &ticket.sub, &ticket.name, true)
         .await;
     let roster = session.roster_json().await;
     let welcome = json!({
@@ -618,6 +741,8 @@ async fn handle_teacher(
     broadcast_roster(&session).await;
 
     let mut session_events = session.notify.subscribe();
+    // Frames for the console only (peek_shot pictures).
+    let mut console_events = session.console.subscribe();
     let stage = state.stage.room(&session.id).await;
     let mut stage_events = stage.tx.subscribe();
     // The table the teacher is currently kibitzing, if any ({"t":"kibitz"}).
@@ -650,6 +775,8 @@ async fn handle_teacher(
         tokio::select! {
             notice = session_events.recv() => {
                 match notice {
+                    // Asks for a student's screen: nothing for the console.
+                    Ok(m) if m.starts_with(crate::sessions::PEEK) => {}
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         // Any session change → fresh lobby frame. Also how a
                         // closed session wakes us to hang up.
@@ -672,6 +799,16 @@ async fn handle_teacher(
             }
             shown = display_events.recv() => {
                 if !forward_display(&mut tx, &session, shown, true, None, &[]).await { break; }
+            }
+            for_console = console_events.recv() => {
+                match for_console {
+                    Ok(frame) => {
+                        if tx.send(Message::Text(frame.to_string())).await.is_err() { break; }
+                    }
+                    // A picture missed while behind is gone; the teacher asks again.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => {}
+                }
             }
             broadcasted = recv_opt(&mut kibitz_events) => {
                 let Some(room) = &kibitz else { continue };
@@ -797,6 +934,48 @@ async fn handle_teacher(
     broadcast_roster(&session).await;
     session.notify_lobby();
     tracing::info!(event = "ws_left", sub = %ticket.sub, role = "teacher", session = %session.id, "");
+}
+
+// ---------------------------------------------------------------------------
+// Screen pictures for the teacher ("peek")
+// ---------------------------------------------------------------------------
+
+/// Check a student's `peek_shot` and pass it to the console connections
+/// (never stored). Returns an error frame for the student when refused:
+/// `bad_peek` (no image / not an image data URL), `too_large` (over
+/// `PEEK_MAX_IMAGE`), `stale_peek` (an id not issued to them in the last
+/// minute, or answered too often).
+fn relay_peek_shot(session: &Session, ticket: &Ticket, token: &str, v: &Value) -> Option<String> {
+    let (Some(id), Some(image)) = (v["id"].as_str(), v["image"].as_str()) else {
+        return Some(err_msg("bad_peek", "peek_shot needs id and image"));
+    };
+    if image.len() > crate::sessions::PEEK_MAX_IMAGE {
+        return Some(err_msg("too_large", "the picture is over 3 MB"));
+    }
+    if !image.starts_with("data:image/") {
+        return Some(err_msg("bad_peek", "image must be an image data URL"));
+    }
+    if !session.accept_peek_shot(id, &ticket.sub) {
+        return Some(err_msg("stale_peek", "no such peek, or it's too old"));
+    }
+    let num = |k: &str| v[k].as_f64().map(Value::from).unwrap_or(Value::Null);
+    let ua: String = v["ua"].as_str().unwrap_or("").chars().take(512).collect();
+    session.to_console(
+        json!({
+            "t": "peek_shot",
+            "sub": ticket.sub,
+            "name": ticket.name,
+            "token": token,
+            "id": id,
+            "image": image,
+            "w": num("w"),
+            "h": num("h"),
+            "dpr": num("dpr"),
+            "ua": ua,
+        })
+        .to_string(),
+    );
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1041,6 +1220,9 @@ fn is_host_control(v: &Value) -> bool {
             | Some("boot")
             | Some("kick")
             | Some("set_pass_sides")
+            | Some("reseat_all")
+            | Some("remove_table")
+            | Some("peek")
     )
 }
 
@@ -1218,6 +1400,64 @@ async fn handle_teacher_msg(
             session.notify_recheck();
             session.notify_lobby();
             None
+        }
+        // Everyone seated again under the current seat policy (changing the
+        // policy never reseats by itself).
+        Some("reseat_all") => {
+            let changed = session.reseat_all().await;
+            for room in changed {
+                let inner = room.state.lock().await;
+                let ev = seats_event(&room, &inner);
+                drop(inner);
+                room.broadcast(ev);
+                session.seats_changed(&room).await;
+                crate::bots::kick(room.clone());
+            }
+            broadcast_roster(session).await;
+            session.notify_recheck();
+            session.notify_lobby();
+            None
+        }
+        Some("remove_table") => {
+            let Some(table) = v["table"].as_str() else {
+                return Some(err_msg("bad_table", "remove_table.table missing"));
+            };
+            match session.remove_table(table).await {
+                Ok(_) => {
+                    broadcast_roster(session).await;
+                    None
+                }
+                Err(e) => Some(err_msg("rejected", &e)),
+            }
+        }
+        // A picture of a student's screen: the student's browser takes it and
+        // sends `peek_shot`, which comes back to the console only.
+        //   {t:"peek", token} (a roster token) or {t:"peek", sub} (the lobby's)
+        Some("peek") => {
+            let sub = match (v["token"].as_str(), v["sub"].as_str()) {
+                (Some(tok), _) => session.sub_of_token(tok).await,
+                (None, Some(sub)) => Some(sub.to_string()),
+                _ => None,
+            };
+            let Some(sub) = sub else {
+                return Some(err_msg("bad_peek", "peek needs a student's token or sub"));
+            };
+            match session.request_peek(&sub).await {
+                Ok(id) => Some(
+                    json!({
+                        "t": "peek_sent",
+                        "id": id,
+                        "sub": sub,
+                        "token": v["token"],
+                    })
+                    .to_string(),
+                ),
+                Err("rate_limited") => Some(err_msg(
+                    "rate_limited",
+                    "asked for that screen a moment ago: wait a little",
+                )),
+                Err(code) => Some(err_msg(code, "that student isn't connected")),
+            }
         }
         Some("wait_to_seat") => {
             session.set_wait_to_seat(v["on"].as_bool().unwrap_or(false));
@@ -1624,7 +1864,10 @@ async fn handle_client_msg(
         | Some("boot")
         | Some("force_advance")
         | Some("kick")
-        | Some("set_pass_sides") => Some(err_msg("not_host", "seat management is host-only")),
+        | Some("set_pass_sides")
+        | Some("reseat_all")
+        | Some("remove_table") => Some(err_msg("not_host", "seat management is host-only")),
+        Some("peek") => Some(err_msg("not_host", "peeking is for the teacher")),
         Some("claim_ruling") => Some(err_msg("not_host", "claim rulings are host-only")),
         // Stepping away: the seat stays theirs, a bot plays it until they're back.
         Some("away") => {
@@ -1778,7 +2021,7 @@ async fn handle_client_msg(
             if !entitled {
                 return Some(err_msg("rejected", "not your turn"));
             }
-            match inner.table.apply(Action::Play {
+            match inner.apply(Action::Play {
                 seat: turn_seat,
                 card,
             }) {
@@ -2074,6 +2317,9 @@ mod tests {
             "pause_bots",
             "assign_seat",
             "boot",
+            "reseat_all",
+            "remove_table",
+            "peek",
         ] {
             assert!(
                 is_host_control(&json!({ "t": t })),
@@ -2081,7 +2327,16 @@ mod tests {
             );
         }
         // …but play frames route through the normal seated-player path.
-        for t in ["bid", "play", "undo", "pong", "kibitz", "hello", "nonsense"] {
+        for t in [
+            "bid",
+            "play",
+            "undo",
+            "pong",
+            "kibitz",
+            "hello",
+            "nonsense",
+            "peek_shot",
+        ] {
             assert!(
                 !is_host_control(&json!({ "t": t })),
                 "{t} must NOT be host-control"
@@ -2140,5 +2395,133 @@ mod tests {
         assert!(v["contract"].is_null());
         // Fresh state for the next board would come via board_advanced.
         let _ = TableState::new(inner.table.board.clone());
+    }
+
+    fn student(sub: &str) -> Ticket {
+        Ticket {
+            sub: sub.into(),
+            name: "Ann".into(),
+            session_id: "s".into(),
+            role: "student".into(),
+            exp: i64::MAX,
+        }
+    }
+
+    fn class() -> Arc<Session> {
+        crate::sessions::Session::new(
+            "s".into(),
+            crate::sessions::SessionKind::TeacherSet,
+            "owner".into(),
+            crate::sessions::SeatPolicy::Manual,
+            Vec::new(),
+            1,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_peek_shot_reaches_the_console_only_for_an_issued_id() {
+        let s = class();
+        s.register_conn("a", "u1", "Ann", false).await;
+        let mut console = s.console.subscribe();
+        let owner = Ticket {
+            role: "teacher".into(),
+            ..student("owner")
+        };
+        // the teacher asks, by roster token
+        let reply = handle_teacher_msg(&s, None, &owner, &json!({"t":"peek","token":"a"}))
+            .await
+            .unwrap();
+        let sent: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(sent["t"], "peek_sent");
+        let id = sent["id"].as_str().unwrap().to_string();
+        // asking again at once is refused
+        let again = handle_teacher_msg(&s, None, &owner, &json!({"t":"peek","sub":"u1"}))
+            .await
+            .unwrap();
+        assert!(again.contains("rate_limited"));
+        // a student can't ask
+        let room = s.rooms_snapshot().await[0].clone();
+        let no = handle_client_msg(
+            &room,
+            Some(&s),
+            &student("u1"),
+            &[],
+            &json!({"t":"peek","sub":"u1"}),
+        )
+        .await
+        .unwrap();
+        assert!(no.contains("not_host"));
+
+        let shot = |id: &str, image: &str| json!({"t":"peek_shot","id":id,"image":image,"w":1280,"h":720,"dpr":2,"ua":"Safari"});
+        let jpeg = "data:image/jpeg;base64,AAAA";
+        // someone else answering Ann's peek, a made-up id, not an image, too big
+        assert!(relay_peek_shot(&s, &student("u2"), "b", &shot(&id, jpeg))
+            .unwrap()
+            .contains("stale_peek"));
+        assert!(
+            relay_peek_shot(&s, &student("u1"), "a", &shot("nope", jpeg))
+                .unwrap()
+                .contains("stale_peek")
+        );
+        assert!(
+            relay_peek_shot(&s, &student("u1"), "a", &shot(&id, "hello"))
+                .unwrap()
+                .contains("bad_peek")
+        );
+        let big = format!(
+            "data:image/jpeg;base64,{}",
+            "A".repeat(crate::sessions::PEEK_MAX_IMAGE)
+        );
+        assert!(relay_peek_shot(&s, &student("u1"), "a", &shot(&id, &big))
+            .unwrap()
+            .contains("too_large"));
+        assert!(
+            console.try_recv().is_err(),
+            "nothing refused reaches the console"
+        );
+        // Ann's own answer goes through
+        assert!(relay_peek_shot(&s, &student("u1"), "a", &shot(&id, jpeg)).is_none());
+        let got: Value = serde_json::from_str(&console.try_recv().unwrap()).unwrap();
+        assert_eq!(got["t"], "peek_shot");
+        assert_eq!(got["sub"], "u1");
+        assert_eq!(got["name"], "Ann");
+        assert_eq!(got["token"], "a");
+        assert_eq!(got["id"], id.as_str());
+        assert_eq!(got["image"], jpeg);
+        assert_eq!(
+            (got["w"].as_f64(), got["dpr"].as_f64()),
+            (Some(1280.0), Some(2.0))
+        );
+        assert_eq!(got["ua"], "Safari");
+    }
+
+    #[tokio::test]
+    async fn the_teacher_removes_a_table_but_not_the_last() {
+        let s = class();
+        s.add_room().await;
+        let owner = student("owner");
+        assert!(handle_teacher_msg(
+            &s,
+            None,
+            &owner,
+            &json!({"t":"remove_table","table":"s-t2"})
+        )
+        .await
+        .is_none());
+        assert_eq!(s.table_count().await, 1);
+        let refused = handle_teacher_msg(
+            &s,
+            None,
+            &owner,
+            &json!({"t":"remove_table","table":"s-t1"}),
+        )
+        .await
+        .unwrap();
+        assert!(refused.contains("rejected"));
+        assert!(
+            handle_teacher_msg(&s, None, &owner, &json!({"t":"reseat_all"}))
+                .await
+                .is_none()
+        );
     }
 }

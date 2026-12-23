@@ -13,9 +13,15 @@
 //!   "boards_pbn": "[Board \"1\"]…",     // raw PBN, parsed here
 //!   "table_count": 2,
 //!   "seat_policy": { "mode": "auto", "pattern": "one_per_seat", "seats": ["S"] },
-//!   "owner_sub": "…user id…"
+//!   "owner_sub": "…user id…",
+//!   "wait_to_seat": true
 //! }
 //! ```
+//! `seat_policy` may also be one of the console's keys as a string
+//! (`"one_per_north"`, `"pairs_ew"`, … — see `SeatPolicy::from_key`).
+//! `wait_to_seat` (optional, default false) holds arrivals in the lobby until
+//! the teacher seats them (`seat_students`), instead of auto-seating them by
+//! the policy.
 //! Creates the session with rooms `"<id>-t1"…"<id>-tN"`, each starting on
 //! the first board. Idempotent: re-POSTing a live id returns the existing
 //! session untouched (a retried create must not evict seated players).
@@ -176,6 +182,9 @@ struct CreateSessionRequest {
     #[serde(default)]
     seat_policy: Value,
     owner_sub: String,
+    /// Hold arrivals in the lobby until the teacher seats them.
+    #[serde(default)]
+    wait_to_seat: bool,
 }
 
 fn default_kind() -> String {
@@ -248,6 +257,8 @@ async fn create_session(
         boards,
         req.table_count,
     );
+    // Only a newly created session takes it (a re-POST leaves a live one be).
+    session.set_wait_to_seat(req.wait_to_seat);
     let (session, created) = state.rooms.insert_session(session).await;
 
     if created {
@@ -285,6 +296,8 @@ async fn create_session(
             "created": created,
             "tables": session.rooms_snapshot().await.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
             "boards": session.deck_status().await.2,
+            "wait_to_seat": session.wait_to_seat.load(std::sync::atomic::Ordering::SeqCst),
+            "seat_policy": session.seat_policy().key(),
         })),
     )
         .into_response()
@@ -329,4 +342,28 @@ async fn delete_session(
     .await;
     tracing::info!(event = "session_closed", id = %id, "");
     (StatusCode::OK, Json(json!({ "ok": true, "removed": true }))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_takes_wait_to_seat_and_a_policy_key_both_optional() {
+        let req: CreateSessionRequest = serde_json::from_value(json!({
+            "id": "x", "boards_pbn": "", "owner_sub": "o",
+            "seat_policy": "one_per_north", "wait_to_seat": true,
+        }))
+        .unwrap();
+        assert!(req.wait_to_seat);
+        assert_eq!(
+            SeatPolicy::from_value(&req.seat_policy).unwrap().key(),
+            "one_per_north"
+        );
+        let old: CreateSessionRequest =
+            serde_json::from_value(json!({ "id": "x", "boards_pbn": "", "owner_sub": "o" }))
+                .unwrap();
+        assert!(!old.wait_to_seat, "default stays as before");
+        assert!(old.seat_policy.is_null());
+    }
 }

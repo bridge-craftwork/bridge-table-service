@@ -39,9 +39,13 @@ use crate::rooms::{BotMode, Room};
 use crate::table::{Action, BidNote, BoardSetup, Phase, PlayLine};
 
 /// Pacing, matching the solo client's feel (useCardPlay.js): a beat between
-/// plays, a longer beat after a completed trick.
+/// plays.
 const BETWEEN_PLAYS: Duration = Duration::from_millis(300);
-const AFTER_TRICK: Duration = Duration::from_millis(1000);
+/// How long a finished trick stays on the table before a bot leads to the
+/// next one, whoever played the trick's last card (`RoomInner::trick_done_at`).
+/// People may still lead at once. 2026-12 class: at 300ms students never saw
+/// what their partner or the opponents had played.
+pub const TRICK_VIEW: Duration = Duration::from_millis(2000);
 
 /// Process-wide bot backends, set once at startup. Absent (e.g. in unit
 /// tests) every choice falls back to RandomLegal / Pass.
@@ -140,9 +144,8 @@ fn pick<T: Copy>(options: &[T], seq: usize) -> T {
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Spawn the per-room keepalive watchdog (idempotent — at most one task per
-/// room). Rooms live for the process lifetime (in-memory registry, no
-/// eviction), so the task never needs to stop; each tick is one cheap
-/// lock-and-fold when nothing is pending.
+/// room). It runs until the teacher removes the table (`Room::closed`); each
+/// tick is one cheap lock-and-fold when nothing is pending.
 pub fn ensure_keepalive(room: Arc<Room>) {
     if room.keepalive_running.swap(true, Ordering::SeqCst) {
         return; // already watching
@@ -152,6 +155,9 @@ pub fn ensure_keepalive(room: Arc<Room>) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
+            if room.is_closed() {
+                return; // the teacher removed this table
+            }
             sweep_reservations(&room).await;
             kick(room.clone());
         }
@@ -182,6 +188,9 @@ async fn sweep_reservations(room: &Arc<Room>) {
 /// Kick the bot driver for a room. Cheap to call after every state change;
 /// only one task runs at a time.
 pub fn kick(room: Arc<Room>) {
+    if room.is_closed() {
+        return; // a removed table plays no more
+    }
     if room.bot_running.swap(true, Ordering::SeqCst) {
         return; // already running
     }
@@ -190,7 +199,7 @@ pub fn kick(room: Arc<Room>) {
             // Idle session (no deal loaded yet) or teacher-paused: bots stay
             // off until loaded / resumed (roadmap §Phase 3.1/3.2).
             if let Some(s) = room.session() {
-                if !s.loaded().await || s.bots_paused() {
+                if !s.loaded().await || s.bots_paused() || room.is_closed() {
                     room.bot_running.store(false, Ordering::SeqCst);
                     return;
                 }
@@ -211,6 +220,9 @@ pub fn kick(room: Arc<Room>) {
 
 async fn bot_turn_pending(room: &Room) -> bool {
     let inner = room.state.lock().await;
+    if unattended(room, &inner) {
+        return false;
+    }
     let f = inner.table.fold();
     match f.next_to_act {
         Some(seat) => {
@@ -219,6 +231,39 @@ async fn bot_turn_pending(room: &Room) -> bool {
         }
         None => false,
     }
+}
+
+/// A class or friends table where no person holds a seat (connected, or
+/// stepped away): its bots don't bid or play for nobody. They start again
+/// when someone sits down (every seating path kicks the driver). The demo
+/// room (no session) is exempt.
+fn unattended(room: &Room, inner: &crate::rooms::RoomInner) -> bool {
+    room.session.is_some() && !inner.has_people()
+}
+
+/// How much longer a bot must wait before leading to a new trick, so the
+/// trick just finished stays in view for `TRICK_VIEW` (see `trick_done_at`).
+/// None: not a lead to trick 2+, or the wait is over.
+fn lead_wait(
+    inner: &crate::rooms::RoomInner,
+    f: &crate::table::Folded,
+    now: Instant,
+) -> Option<Duration> {
+    let leading = f.phase == Phase::Play
+        && !f.completed_tricks.is_empty()
+        && f.current_trick
+            .as_ref()
+            .is_none_or(|(_, plays)| plays.is_empty());
+    if !leading {
+        return None;
+    }
+    let (count, at) = inner.trick_done_at?;
+    if count != f.completed_tricks.len() {
+        return None; // stamped for another trick (an undo went past it)
+    }
+    TRICK_VIEW
+        .checked_sub(now.saturating_duration_since(at))
+        .filter(|d| !d.is_zero())
 }
 
 /// Board-mode gate for the driver: bid-only boards have no bot cardplay
@@ -372,6 +417,9 @@ async fn act_once(room: &Room) -> bool {
     // what it needs. The lock is dropped before any HTTP.
     let (deal_no, pending) = {
         let inner = room.state.lock().await;
+        if unattended(room, &inner) {
+            return false;
+        }
         let f = inner.table.fold();
         let Some(seat) = f.next_to_act else {
             return false;
@@ -381,6 +429,15 @@ async fn act_once(room: &Room) -> bool {
         }
         if !mode_forces_bot(&inner, &f) && !is_bot_seat(&inner, &f, seat) {
             return false;
+        }
+        // A bot is to lead the next trick: let the last one be seen first.
+        // Sleep the rest of the view time (less the beat the next pass sleeps
+        // anyway) with the lock released, then re-decide — a person may have
+        // led meanwhile, or undone.
+        if let Some(wait) = lead_wait(&inner, &f, Instant::now()) {
+            drop(inner);
+            tokio::time::sleep(wait.saturating_sub(BETWEEN_PLAYS)).await;
+            return true;
         }
         let seq = inner.table.seq();
         let pending = match f.phase {
@@ -527,7 +584,7 @@ async fn act_once(room: &Room) -> bool {
         tracing::debug!(event = "bot_suggestion_stale", "state changed mid-think");
         return true;
     }
-    let new_seq = match inner.table.apply(action.clone()) {
+    let new_seq = match inner.apply(action.clone()) {
         Ok(s) => s,
         Err(e) => {
             // Unreachable in principle: suggestions are validated against
@@ -591,7 +648,6 @@ async fn act_once(room: &Room) -> bool {
         }
     };
 
-    let trick_pause = event["trick_winner"].is_string();
     // A bot action can end the board (last card, or the 4th pass of a
     // passed-out deal): broadcast the result like a human action would.
     let complete = inner.result_json().map(|result| {
@@ -621,9 +677,6 @@ async fn act_once(room: &Room) -> bool {
     }
     // Keep the teacher's lobby grid live (phase / trick counts / turn).
     room.notify_session_lobby();
-    if trick_pause {
-        tokio::time::sleep(AFTER_TRICK - BETWEEN_PLAYS).await;
-    }
     true
 }
 
@@ -1145,5 +1198,105 @@ mod tests {
         assert!(file_lead_due(&inner, &f), "the file's ♠K is led for South");
         drop(inner);
         assert!(bot_turn_pending(&room).await);
+    }
+
+    /// Bid the demo board to 1NT by North (dealer N): 1N P P P → East leads.
+    fn into_play(inner: &mut crate::rooms::RoomInner) {
+        use Direction::*;
+        for (seat, call) in [(North, "1N"), (East, "P"), (South, "P"), (West, "P")] {
+            inner
+                .apply(Action::Call {
+                    seat,
+                    call: Call::from_pbn(call).unwrap(),
+                })
+                .unwrap();
+        }
+    }
+
+    /// Play the first legal card for whoever is on turn.
+    fn play_one(inner: &mut crate::rooms::RoomInner) {
+        let f = inner.table.fold();
+        let seat = f.next_to_act.unwrap();
+        let remaining = inner.table.remaining(seat, &f);
+        let lead = f
+            .current_trick
+            .as_ref()
+            .and_then(|(_, plays)| plays.first().map(|(_, c)| c.suit));
+        let card = crate::engine::play::legal_cards(&remaining, lead)[0];
+        inner.apply(Action::Play { seat, card }).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_finished_trick_stays_in_view_before_a_bot_leads() {
+        let room = crate::rooms::Room::new_for_test("t");
+        let mut inner = room.state.lock().await;
+        into_play(&mut inner);
+        let now = Instant::now();
+        let f = inner.table.fold();
+        assert_eq!(
+            lead_wait(&inner, &f, now),
+            None,
+            "the opening lead: no wait"
+        );
+        for _ in 0..3 {
+            play_one(&mut inner);
+            let f = inner.table.fold();
+            assert_eq!(lead_wait(&inner, &f, Instant::now()), None, "mid-trick");
+        }
+        play_one(&mut inner); // the 4th card, whoever played it
+        let (count, at) = inner.trick_done_at.unwrap();
+        assert_eq!(count, 1);
+        let f = inner.table.fold();
+        assert_eq!(lead_wait(&inner, &f, at), Some(TRICK_VIEW));
+        assert_eq!(
+            lead_wait(&inner, &f, at + Duration::from_millis(1500)),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(lead_wait(&inner, &f, at + TRICK_VIEW), None);
+        // the next lead is down: following cards don't wait
+        play_one(&mut inner);
+        let f = inner.table.fold();
+        assert_eq!(lead_wait(&inner, &f, at), None);
+        // an undo back past the trick: the stamp is for a trick no longer done
+        inner.table.undo_to(4 + 2).unwrap();
+        let f = inner.table.fold();
+        assert_eq!(lead_wait(&inner, &f, at), None);
+        // a new deal forgets it
+        let board = inner.table.board.clone();
+        inner.deal(0, &board, crate::hot_seat::SeatHot::AsDealt);
+        assert!(inner.trick_done_at.is_none());
+    }
+
+    /// A session table where nobody holds a seat: the bots rest; a person
+    /// sitting down (or stepping away) brings them back.
+    #[tokio::test]
+    async fn bots_rest_at_a_table_with_no_people() {
+        use Direction::*;
+        let pbn = "[Board \"1\"]\n[Dealer \"N\"]\n[Vulnerable \"None\"]\n[Deal \"N:K843.T542.J6.863 AQJ7.K.Q75.AT942 962.AJ7.KT82.J75 T5.Q9863.A943.KQ\"]\n";
+        let s = crate::sessions::Session::new(
+            "s".into(),
+            crate::sessions::SessionKind::TeacherSet,
+            "owner".into(),
+            crate::sessions::SeatPolicy::Manual,
+            crate::sessions::parse_boards(pbn).unwrap(),
+            1,
+        );
+        let room = s.rooms_snapshot().await[0].clone();
+        // North (a bot) is on turn, but nobody is here
+        assert!(!bot_turn_pending(&room).await);
+        assert!(!act_once(&room).await);
+        // someone sits at South: North's bot bids again
+        room.state.lock().await.try_seat(South, "u1", "Ann");
+        assert!(bot_turn_pending(&room).await);
+        // their connection drops: nobody left to play for
+        room.state.lock().await.mark_disconnected("u1");
+        assert!(!bot_turn_pending(&room).await);
+        // stepped away still counts as here
+        room.state.lock().await.set_away("u1", true);
+        assert!(bot_turn_pending(&room).await);
+        // a removed table never runs its bots
+        room.closed.store(true, Ordering::SeqCst);
+        kick(room.clone());
+        assert!(!room.bot_running.load(Ordering::SeqCst));
     }
 }
