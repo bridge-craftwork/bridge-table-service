@@ -20,6 +20,11 @@
 //!   seat (S, W, N, E) round-robin, auto-creating as needed.
 //! - `{"mode":"manual"}` — arrivals wait in the lobby until the teacher seats
 //!   them (`assign_seat` / `seat_students`).
+//! - Or one of the console's short keys as a string (`"one_per_north"`,
+//!   `"two_per_ew"`, `"pairs_ew"`, `"fill_tables"`, … — `SeatPolicy::from_key`).
+//!
+//! The policy places arrivals and the teacher's `seat_students` /
+//! `reseat_all`; changing it moves nobody already seated.
 //!
 //! Sessions can start with **0 tables** (student-fill creates them) and with
 //! **`wait_to_seat`** on (Zoom-style waiting room: arrivals wait until
@@ -131,11 +136,15 @@ pub enum SeatPolicy {
 }
 
 impl SeatPolicy {
-    /// Parse the seat-policy JSON documented in the module header.
-    /// Missing/empty → the first-free default.
+    /// Parse the seat-policy JSON documented in the module header, or one of
+    /// the console's short keys as a plain string (`"one_per_north"`, see
+    /// `from_key`). Missing/empty → the first-free default.
     pub fn from_value(v: &Value) -> Result<Self, String> {
         if v.is_null() {
             return Ok(SeatPolicy::FirstFree);
+        }
+        if let Some(key) = v.as_str() {
+            return SeatPolicy::from_key(key).ok_or_else(|| format!("unknown seat policy '{key}'"));
         }
         let mode = v["mode"].as_str().unwrap_or("auto");
         match mode {
@@ -181,29 +190,61 @@ impl SeatPolicy {
         }
     }
 
-    /// Short key ↔ policy for the console dropdown (a curated subset of the
-    /// full JSON policy space).
+    /// Short key ↔ policy for the console's seating menu (Shark-style shapes;
+    /// a curated subset of the full JSON policy space). Where students sit is
+    /// separate from where each board's hot seat goes (`seat_hot`).
+    ///
+    /// - `one_per_north|east|south|west`: one student per table, in that seat.
+    /// - `two_per_ns|ew`: up to two per table on that side, spread out — every
+    ///   table gets its first student (S, or W) before any gets a second (N, or
+    ///   E).
+    /// - `pairs_ns|ew`: partners together — a table's whole side (S+N, or
+    ///   W+E) fills before the next table gets anyone.
+    /// - `fill_tables`: four per table, a table filled (S, N, W, E) before the
+    ///   next.
+    /// - `first_free`: four per table, spread out (S at every table, then W,
+    ///   N, E).
+    /// - `manual`: nobody is seated until the teacher does it.
     pub fn from_key(key: &str) -> Option<SeatPolicy> {
-        use Direction::{North, South};
+        use Direction::{East, North, South, West};
         match key {
             "first_free" => Some(SeatPolicy::FirstFree),
+            "one_per_north" => Some(SeatPolicy::OnePerSeat(vec![North])),
+            "one_per_east" => Some(SeatPolicy::OnePerSeat(vec![East])),
             "one_per_south" => Some(SeatPolicy::OnePerSeat(vec![South])),
+            "one_per_west" => Some(SeatPolicy::OnePerSeat(vec![West])),
             "two_per_ns" => Some(SeatPolicy::OnePerSeat(vec![South, North])),
+            "two_per_ew" => Some(SeatPolicy::OnePerSeat(vec![West, East])),
             "pairs_ns" => Some(SeatPolicy::Pairs(vec![Side::NS])),
+            "pairs_ew" => Some(SeatPolicy::Pairs(vec![Side::EW])),
+            "fill_tables" => Some(SeatPolicy::Pairs(vec![Side::NS, Side::EW])),
             "manual" => Some(SeatPolicy::Manual),
             _ => None,
         }
     }
 
+    /// The console key for this policy (`custom` for a JSON policy outside
+    /// the menu).
     pub fn key(&self) -> &'static str {
-        use Direction::{North, South};
+        use Direction::{East, North, South, West};
         match self {
             SeatPolicy::FirstFree => "first_free",
             SeatPolicy::Manual => "manual",
-            SeatPolicy::OnePerSeat(s) if s.as_slice() == [South] => "one_per_south",
-            SeatPolicy::OnePerSeat(s) if s.as_slice() == [South, North] => "two_per_ns",
-            SeatPolicy::Pairs(s) if s.as_slice() == [Side::NS] => "pairs_ns",
-            _ => "custom",
+            SeatPolicy::OnePerSeat(s) => match s.as_slice() {
+                [North] => "one_per_north",
+                [East] => "one_per_east",
+                [South] => "one_per_south",
+                [West] => "one_per_west",
+                [South, North] => "two_per_ns",
+                [West, East] => "two_per_ew",
+                _ => "custom",
+            },
+            SeatPolicy::Pairs(s) => match s.as_slice() {
+                [Side::NS] => "pairs_ns",
+                [Side::EW] => "pairs_ew",
+                [Side::NS, Side::EW] => "fill_tables",
+                _ => "custom",
+            },
         }
     }
 }
@@ -279,6 +320,85 @@ pub struct ConnMeta {
     /// in the registry (connected=false) so the roster greys them while the
     /// zombie-seat grace runs.
     pub connected: bool,
+    /// A host connection (the owner, or a teacher-role ticket), console or
+    /// seated. `reseat_all` leaves hosts where they are.
+    pub host: bool,
+}
+
+/// How long a `peek` id stays good for the student's `peek_shot`.
+pub const PEEK_TTL: Duration = Duration::from_secs(60);
+/// The least time between two peeks at the same student.
+pub const PEEK_GAP: Duration = Duration::from_secs(2);
+/// At most this many peeks outstanding (issued in the last `PEEK_TTL`).
+pub const PEEK_MAX_OPEN: usize = 30;
+/// Shots accepted per peek id (a student may answer from two devices).
+pub const PEEK_SHOTS_PER_ID: u8 = 3;
+/// The largest `peek_shot` image accepted (the data URL's length in bytes).
+pub const PEEK_MAX_IMAGE: usize = 3 * 1024 * 1024;
+
+/// One issued peek: whose screen, when, and how many shots came back.
+#[derive(Debug, Clone)]
+struct PeekTicket {
+    sub: String,
+    at: Instant,
+    shots: u8,
+}
+
+/// The peeks the console asked for (teacher → student screen pictures).
+/// Ids are random, issued here, and good for `PEEK_TTL`; pictures are never
+/// stored, only passed to the console.
+#[derive(Debug, Default)]
+pub struct PeekBook {
+    issued: HashMap<String, PeekTicket>,
+    last_for: HashMap<String, Instant>,
+}
+
+impl PeekBook {
+    fn prune(&mut self, now: Instant) {
+        self.issued
+            .retain(|_, t| now.saturating_duration_since(t.at) < PEEK_TTL);
+        self.last_for
+            .retain(|_, at| now.saturating_duration_since(*at) < PEEK_TTL);
+    }
+
+    /// Issue a peek id for `sub`, or refuse (`rate_limited`) when the same
+    /// student was peeked at under `PEEK_GAP` ago or too many are open.
+    pub fn issue(&mut self, sub: &str, now: Instant) -> Result<String, &'static str> {
+        self.prune(now);
+        if self
+            .last_for
+            .get(sub)
+            .is_some_and(|at| now.saturating_duration_since(*at) < PEEK_GAP)
+            || self.issued.len() >= PEEK_MAX_OPEN
+        {
+            return Err("rate_limited");
+        }
+        let id = format!("{:024x}", rand::random::<u128>() >> 32);
+        self.issued.insert(
+            id.clone(),
+            PeekTicket {
+                sub: sub.to_string(),
+                at: now,
+                shots: 0,
+            },
+        );
+        self.last_for.insert(sub.to_string(), now);
+        Ok(id)
+    }
+
+    /// Whether `sub` may answer peek `id` now (issued to them, under
+    /// `PEEK_TTL` ago, fewer than `PEEK_SHOTS_PER_ID` shots so far). Counts
+    /// the shot when it may.
+    pub fn accept(&mut self, id: &str, sub: &str, now: Instant) -> bool {
+        self.prune(now);
+        match self.issued.get_mut(id) {
+            Some(t) if t.sub == sub && t.shots < PEEK_SHOTS_PER_ID => {
+                t.shots += 1;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The bridge-classroom account id behind a ticket subject, or `None` for a
@@ -347,9 +467,9 @@ pub struct Session {
     /// The loaded set + label + lockstep pointer. Swappable at runtime
     /// (`load_boards`); empty = idle. Never held across a room lock.
     pub deck: Mutex<Deck>,
-    /// Tables. **Append-only for now** (grow on student-fill / add_tables;
-    /// removal is a later phase). Snapshot-and-drop the guard before locking a
-    /// room — never hold this across a room lock.
+    /// Tables (grow on student-fill / add_tables; the teacher removes one with
+    /// `remove_table`, which also closes it). Snapshot-and-drop the guard
+    /// before locking a room — never hold this across a room lock.
     pub rooms: tokio::sync::RwLock<Vec<Arc<Room>>>,
     /// Weak back-ref so we can build new rooms after construction (auto-create
     /// on student-fill, add_tables).
@@ -367,8 +487,6 @@ pub struct Session {
     /// every connection in the session; players ignore LOBBY, teachers
     /// rebuild their lobby frame on anything.
     pub notify: broadcast::Sender<String>,
-    /// Round-robin cursor distributing arrivals across tables.
-    next_arrival: AtomicUsize,
     pub kibitzers: Mutex<HashMap<String, Kibitzer>>,
     /// Live connections keyed by opaque per-connection token. The roster is
     /// built from this (one entry per human connection, seated or waiting or
@@ -378,6 +496,11 @@ pub struct Session {
     /// The display relay (src/display.rs): GUI-only settings and messages the
     /// service stores and passes on without reading. Leaf lock.
     pub display: crate::display::Display,
+    /// Issued peeks (see `PeekBook`). Leaf lock.
+    pub peeks: std::sync::Mutex<PeekBook>,
+    /// Frames for the teacher console connections only (`peek_shot`). Kept
+    /// apart from `notify` so a picture never goes to the players' tasks.
+    pub console: broadcast::Sender<Arc<str>>,
 }
 
 /// Where an arriving connection ends up. Always bound to a room (a lobby member
@@ -386,6 +509,34 @@ pub struct Placement {
     pub room: Arc<Room>,
     /// None → in the lobby (waiting / parked / manual).
     pub seat: Option<Direction>,
+    /// A guest took back a seat or lobby place held under another guest sub
+    /// with the same name (a new tab mints a new guest). That old sub's
+    /// connections are stale: the caller drops them (see `SUPERSEDE`).
+    pub superseded: Option<String>,
+}
+
+impl Placement {
+    fn at(room: Arc<Room>, seat: Option<Direction>) -> Self {
+        Placement {
+            room,
+            seat,
+            superseded: None,
+        }
+    }
+}
+
+/// Session-channel marker prefix: `SUPERSEDE:<token>:<sub>` — every player
+/// connection of `<sub>` except the one with `<token>` closes (a rejoin took
+/// its seat). Never sent to clients.
+pub const SUPERSEDE: &str = "SUPERSEDE:";
+/// Session-channel marker prefix: `PEEK:<id>:<sub>` — every player
+/// connection of `<sub>` sends its client `{"t":"peek","id":…}`. Never sent
+/// to clients.
+pub const PEEK: &str = "PEEK:";
+
+/// Whether a ticket subject is a guest's (`guest-<uuid>`, minted per tab).
+pub fn is_guest(sub: &str) -> bool {
+    sub.starts_with("guest-")
 }
 
 impl Session {
@@ -454,10 +605,11 @@ impl Session {
                 wait_to_seat: std::sync::atomic::AtomicBool::new(false),
                 open_boards: AtomicUsize::new(open),
                 notify,
-                next_arrival: AtomicUsize::new(0),
                 kibitzers: Mutex::new(HashMap::new()),
                 connections: Mutex::new(HashMap::new()),
                 display: crate::display::Display::default(),
+                peeks: std::sync::Mutex::new(PeekBook::default()),
+                console: broadcast::channel(16).0,
             }
         })
     }
@@ -767,7 +919,10 @@ impl Session {
     /// opaque `token`. Any prior entry for the same `sub` is dropped first so
     /// a participant is one roster entry — a reconnect mints a fresh token and
     /// supersedes the stale (disconnected) one.
-    pub async fn register_conn(&self, token: &str, sub: &str, name: &str) {
+    ///
+    /// A connection whose token has been dropped this way is stale: its exit
+    /// path must leave the seat alone (`is_registered`).
+    pub async fn register_conn(&self, token: &str, sub: &str, name: &str, host: bool) {
         let mut c = self.connections.lock().await;
         c.retain(|t, m| t == token || m.sub != sub);
         c.insert(
@@ -776,8 +931,78 @@ impl Session {
                 sub: sub.to_string(),
                 name: name.to_string(),
                 connected: true,
+                host,
             },
         );
+    }
+
+    /// Whether `token` is still this session's connection (false once a
+    /// rejoin by the same person, or a kick, dropped it).
+    pub async fn is_registered(&self, token: &str) -> bool {
+        self.connections.lock().await.contains_key(token)
+    }
+
+    /// Drop every registry entry for `sub` (a guest whose seat a new tab took
+    /// back under a new sub) and tell those connections to close.
+    pub async fn supersede(&self, keep_token: &str, sub: &str) {
+        self.connections
+            .lock()
+            .await
+            .retain(|t, m| t == keep_token || m.sub != sub);
+        let _ = self.notify.send(format!("{SUPERSEDE}{keep_token}:{sub}"));
+    }
+
+    /// The ticket subject behind a roster token.
+    /// Who holds `seat` at table `table_id` (a person, not a bot): their sub.
+    /// The console addresses a seated student's peek this way; its lobby frame
+    /// carries table and seat but no subs.
+    pub async fn sub_at_seat(&self, table_id: &str, seat: Direction) -> Option<String> {
+        let room = self.room_by_id(table_id).await?;
+        let inner = room.state.lock().await;
+        inner.seats.get(&seat).map(|occ| occ.sub.clone())
+    }
+
+    pub async fn sub_of_token(&self, token: &str) -> Option<String> {
+        self.connections
+            .lock()
+            .await
+            .get(token)
+            .map(|m| m.sub.clone())
+    }
+
+    /// Ask every connection of student `sub` for a picture of their screen.
+    /// Returns the peek id, or an error code: `not_here` (no live player
+    /// connection for them), `rate_limited`.
+    pub async fn request_peek(&self, sub: &str) -> Result<String, &'static str> {
+        let here = self
+            .connections
+            .lock()
+            .await
+            .values()
+            .any(|m| m.sub == sub && m.connected && !m.host);
+        if !here {
+            return Err("not_here");
+        }
+        let id = self
+            .peeks
+            .lock()
+            .map_err(|_| "rate_limited")?
+            .issue(sub, Instant::now())?;
+        let _ = self.notify.send(format!("{PEEK}{id}:{sub}"));
+        Ok(id)
+    }
+
+    /// Whether a `peek_shot` from `sub` answering `id` may go to the console.
+    pub fn accept_peek_shot(&self, id: &str, sub: &str) -> bool {
+        self.peeks
+            .lock()
+            .map(|mut p| p.accept(id, sub, Instant::now()))
+            .unwrap_or(false)
+    }
+
+    /// Pass a frame to the teacher console connections only.
+    pub fn to_console(&self, frame: String) {
+        let _ = self.console.send(Arc::from(frame));
     }
 
     /// Mark a connection's socket dropped (kept in the registry so a zombie
@@ -901,10 +1126,8 @@ impl Session {
     ) -> Option<(Arc<Room>, Direction)> {
         match shape {
             SeatPolicy::Manual => None,
-            SeatPolicy::OnePerSeat(seats) => {
-                let start = self.next_arrival.fetch_add(1, Ordering::SeqCst);
-                self.seat_round_robin(rooms, start, seats, sub, name).await
-            }
+            // Spread out: the first listed seat at every table, then the next.
+            SeatPolicy::OnePerSeat(seats) => Self::seat_by_level(rooms, seats, sub, name).await,
             SeatPolicy::Pairs(sides) => {
                 // Fill a table's whole side before the next, so partners land
                 // together.
@@ -928,32 +1151,27 @@ impl Session {
                     Direction::North,
                     Direction::East,
                 ];
-                let start = self.next_arrival.fetch_add(1, Ordering::SeqCst);
-                self.seat_round_robin(rooms, start, &FILL_ORDER, sub, name)
-                    .await
+                Self::seat_by_level(rooms, &FILL_ORDER, sub, name).await
             }
         }
     }
 
-    /// Try `rooms` from `start % n`, taking the first free seat from `seats`.
-    async fn seat_round_robin(
-        &self,
+    /// Take `seats[0]` at the first table where it's free, else `seats[1]` at
+    /// the first table where that's free, and so on: every table gets its
+    /// first student before any table gets a second, in table order, and a
+    /// gap left by someone who moved is filled first. (This replaced a
+    /// round-robin cursor that could hand a second seat at one table while
+    /// another table had nobody.)
+    async fn seat_by_level(
         rooms: &[Arc<Room>],
-        start: usize,
         seats: &[Direction],
         sub: &str,
         name: &str,
     ) -> Option<(Arc<Room>, Direction)> {
-        let n = rooms.len();
-        if n == 0 {
-            return None;
-        }
-        for offset in 0..n {
-            let idx = (start + offset) % n;
-            let mut inner = rooms[idx].state.lock().await;
-            for &seat in seats {
-                if inner.try_seat(seat, sub, name) {
-                    return Some((rooms[idx].clone(), seat));
+        for &seat in seats {
+            for room in rooms {
+                if room.state.lock().await.try_seat(seat, sub, name) {
+                    return Some((room.clone(), seat));
                 }
             }
         }
@@ -1020,26 +1238,28 @@ impl Session {
                 .await
                 .try_seat(Direction::South, sub, name)
             {
-                return Placement {
-                    room,
-                    seat: Some(Direction::South),
-                };
+                return Placement::at(room, Some(Direction::South));
             }
             // South is held by a live player — fall through to normal placement
             // (don't evict a connected human to seat the owner).
         }
-        // 1. Reconnect: an existing seat always wins.
+        // 1. Reconnect: an existing seat always wins — also while the old
+        //    connection still shows connected (a reload whose old socket hasn't
+        //    closed yet, or a second device). The caller drops that stale
+        //    connection (`register_conn` + SUPERSEDE), so it can't mark the
+        //    seat disconnected after the fact.
         for room in &rooms {
             let mut inner = room.state.lock().await;
-            if let Some((&seat, _)) = inner.seats.iter().find(|(_, o)| o.sub == sub) {
-                let occ = inner.seats.get_mut(&seat).unwrap();
+            if let Some(occ) = inner.seats.values_mut().find(|o| o.sub == sub) {
                 occ.connected = true;
                 occ.disconnected_at = None;
                 occ.name = name.to_string();
-                return Placement {
-                    room: room.clone(),
-                    seat: Some(seat),
-                };
+                let seat = inner
+                    .seats
+                    .iter()
+                    .find(|(_, o)| o.sub == sub)
+                    .map(|(&s, _)| s);
+                return Placement::at(room.clone(), seat);
             }
         }
         // 1.5. Redeem a seat reservation: a ticket whose `sub` matches a live
@@ -1053,10 +1273,7 @@ impl Session {
                 if let Some(seat) = inner.reserved_seat_for(sub, now) {
                     inner.cancel_reservation(seat);
                     if inner.try_seat(seat, sub, name) {
-                        return Placement {
-                            room: room.clone(),
-                            seat: Some(seat),
-                        };
+                        return Placement::at(room.clone(), Some(seat));
                     }
                     // Seat taken by a human in the interim — fall through.
                 }
@@ -1076,28 +1293,63 @@ impl Session {
                 Some(r) => r,
                 None => self.watch_table(&rooms).await,
             };
-            return Placement { room, seat: None };
+            return Placement::at(room, None);
         }
         // 2.5. Name reclaim: a guest who lost their tab reconnects under a fresh
         //   sub (guest subs are random per mint). If a DISCONNECTED seat holds
         //   their display name, take it over instead of creating a duplicate —
-        //   otherwise the same student shows up at two tables.
+        //   otherwise the same student shows up at two tables. Between two
+        //   GUEST subs the seat may still show connected (the old tab is open,
+        //   or its socket hasn't closed yet): it's taken back all the same and
+        //   the old guest's connections are dropped (`superseded`).
+        let guest = is_guest(sub);
         for room in &rooms {
             let mut inner = room.state.lock().await;
             let stale = inner
                 .seats
                 .iter()
-                .find(|(_, o)| !o.connected && o.name == name)
-                .map(|(&s, _)| s);
-            if let Some(seat) = stale {
-                let occ = inner.seats.get_mut(&seat).unwrap();
-                occ.sub = sub.to_string();
-                occ.connected = true;
-                occ.disconnected_at = None;
+                .find(|(_, o)| {
+                    o.name == name && o.sub != sub && (!o.connected || (guest && is_guest(&o.sub)))
+                })
+                .map(|(&s, o)| (s, o.sub.clone()));
+            if let Some((seat, old_sub)) = stale {
+                // every seat the old sub held here (multi-seat) moves over
+                for occ in inner.seats.values_mut().filter(|o| o.sub == old_sub) {
+                    occ.sub = sub.to_string();
+                    occ.connected = true;
+                    occ.disconnected_at = None;
+                }
                 return Placement {
                     room: room.clone(),
                     seat: Some(seat),
+                    superseded: Some(old_sub),
                 };
+            }
+        }
+        // 2.6. The same for a guest waiting in the lobby under an old guest sub
+        //   with this name: take over their place (and parked state).
+        if guest {
+            let mut kib = self.kibitzers.lock().await;
+            let old = kib
+                .iter()
+                .find(|(s, k)| k.name == name && is_guest(s) && s.as_str() != sub)
+                .map(|(s, _)| s.clone());
+            if let Some(old_sub) = old {
+                if let Some(k) = kib.remove(&old_sub) {
+                    let room_id = k.room_id.clone();
+                    kib.insert(sub.to_string(), k);
+                    drop(kib);
+                    let room =
+                        match room_id.and_then(|id| rooms.iter().find(|r| r.id == id).cloned()) {
+                            Some(r) => r,
+                            None => self.watch_table(&rooms).await,
+                        };
+                    return Placement {
+                        room,
+                        seat: None,
+                        superseded: Some(old_sub),
+                    };
+                }
             }
         }
         // 2.75. `?seat=` invite: under Manual policy, a free requested seat is
@@ -1106,10 +1358,7 @@ impl Session {
         let policy = self.seat_policy();
         if let (Some(req), SeatPolicy::Manual) = (requested, &policy) {
             if let Some((room, seat)) = self.try_seat_specific(req, sub, name).await {
-                return Placement {
-                    room,
-                    seat: Some(seat),
-                };
+                return Placement::at(room, Some(seat));
             }
         }
         // 3. New arrival: auto-seat unless waiting-room / manual.
@@ -1117,17 +1366,14 @@ impl Session {
             !self.wait_to_seat.load(Ordering::SeqCst) && !matches!(policy, SeatPolicy::Manual);
         if auto {
             let (room, seat) = self.seat_one(&policy, sub, name).await;
-            return Placement {
-                room,
-                seat: Some(seat),
-            };
+            return Placement::at(room, Some(seat));
         }
         // Waiting lobby: watch a table (create one if none yet). Not parked →
         // eligible for auto-fill / seat_students.
         let room = self.watch_table(&rooms).await;
         self.add_lobby(sub, name, Some(room.id.clone()), false)
             .await;
-        Placement { room, seat: None }
+        Placement::at(room, None)
     }
 
     /// A table for a lobby member to watch: the first existing table, or a
@@ -1196,6 +1442,154 @@ impl Session {
             }
         }
         changed
+    }
+
+    /// The subjects of host connections (owner, teacher-role tickets), whom
+    /// `reseat_all` leaves where they are.
+    async fn host_subs(&self) -> std::collections::HashSet<String> {
+        let mut hosts: std::collections::HashSet<String> = self
+            .connections
+            .lock()
+            .await
+            .values()
+            .filter(|m| m.host)
+            .map(|m| m.sub.clone())
+            .collect();
+        hosts.insert(self.owner_sub.clone());
+        hosts
+    }
+
+    /// The teacher's "reseat everyone": every connected seated student (not
+    /// a host; someone stepped away counts, and stays away) leaves their seat
+    /// and is seated again under the current seat policy, in table order then
+    /// N, E, S, W — so a class that sat down NESW before the teacher chose
+    /// "one per table at E" ends up that way. Manual reseats as first-free,
+    /// like `seat_students`. Students whose connection has dropped keep their
+    /// seats. Tables are created as needed; ones left empty stay (their bots
+    /// rest — see bots.rs `unattended`).
+    ///
+    /// A table whose people changed and whose board is mid-auction or
+    /// mid-play gets that same board dealt fresh. Returns the tables whose
+    /// seats changed. Changing the policy never does this by itself.
+    pub async fn reseat_all(&self) -> Vec<Arc<Room>> {
+        let _seat_guard = self.seating.lock().await;
+        let hosts = self.host_subs().await;
+        let rooms = self.rooms_snapshot().await;
+        // (person, where they were)
+        let mut movers: Vec<(crate::rooms::Occupant, String, Direction)> = Vec::new();
+        for room in &rooms {
+            let mut inner = room.state.lock().await;
+            for seat in [
+                Direction::North,
+                Direction::East,
+                Direction::South,
+                Direction::West,
+            ] {
+                let take = inner
+                    .seats
+                    .get(&seat)
+                    .is_some_and(|o| o.connected && !hosts.contains(&o.sub));
+                if take {
+                    if let Some(occ) = inner.vacate(seat) {
+                        movers.push((occ, room.id.clone(), seat));
+                    }
+                }
+            }
+        }
+        if movers.is_empty() {
+            return Vec::new();
+        }
+        let shape = self.bulk_shape();
+        let mut changed: Vec<Arc<Room>> = Vec::new();
+        let note = |room: Arc<Room>, changed: &mut Vec<Arc<Room>>| {
+            if !changed.iter().any(|r| r.id == room.id) {
+                changed.push(room);
+            }
+        };
+        for (occ, old_room, old_seat) in movers {
+            let (room, seat) = self.seat_one(&shape, &occ.sub, &occ.name).await;
+            if occ.away {
+                room.state.lock().await.set_away(&occ.sub, true);
+            }
+            if room.id != old_room || seat != old_seat {
+                note(room.clone(), &mut changed);
+                if let Some(old) = rooms.iter().find(|r| r.id == old_room) {
+                    note(old.clone(), &mut changed);
+                }
+            }
+        }
+        // A hand in progress at a changed table starts again (same board).
+        let boards = self.deck.lock().await.boards.clone();
+        for room in &changed {
+            let redealt = {
+                let mut inner = room.state.lock().await;
+                let index = inner.board_index;
+                let in_progress = inner.table.seq() > 0
+                    && inner.table.fold().phase != crate::table::Phase::Complete;
+                match boards.get(index) {
+                    Some(board) if in_progress => {
+                        inner.deal(index, board, self.seat_hot());
+                        Some((index, board.number))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((index, number)) = redealt {
+                self.announce_board(room, index, number).await;
+            }
+        }
+        changed
+    }
+
+    /// The teacher removes a table. People seated or watching there go to
+    /// the lobby (waiting, so `seat_students` can place them; someone stepped
+    /// away goes too), watching the first remaining table. The room is
+    /// dropped from the session and closed: its keepalive loop ends and its
+    /// bots stop. Everyone at it gets `table_removed`, then a RECHECK rebinds
+    /// their connections. The last table can't be removed (a lobby member
+    /// always watches one). Returns the removed room.
+    pub async fn remove_table(&self, table_id: &str) -> Result<Arc<Room>, String> {
+        let _seat_guard = self.seating.lock().await;
+        let (room, watch) = {
+            let mut rooms = self.rooms.write().await;
+            let Some(pos) = rooms.iter().position(|r| r.id == table_id) else {
+                return Err(format!("unknown table {table_id}"));
+            };
+            if rooms.len() <= 1 {
+                return Err("the last table can't be removed".into());
+            }
+            let room = rooms.remove(pos);
+            (room, rooms[0].clone())
+        };
+        room.closed.store(true, Ordering::SeqCst);
+        let people: Vec<crate::rooms::Occupant> = {
+            let mut inner = room.state.lock().await;
+            inner.reservations.clear();
+            inner.seats.drain().map(|(_, o)| o).collect()
+        };
+        for occ in people {
+            if (occ.connected || occ.away) && self.seats_of(&occ.sub).await.is_empty() {
+                self.add_lobby(&occ.sub, &occ.name, Some(watch.id.clone()), false)
+                    .await;
+            }
+        }
+        for k in self.kibitzers.lock().await.values_mut() {
+            if k.room_id.as_deref() == Some(table_id) {
+                k.room_id = Some(watch.id.clone());
+            }
+        }
+        room.broadcast(
+            json!({
+                "t": "event",
+                "table_id": room.id,
+                "kind": "table_removed",
+            })
+            .to_string(),
+        );
+        tracing::info!(event = "table_removed", session = %self.id, table = %room.id, "");
+        self.notify_recheck();
+        self.notify_lobby();
+        Ok(room)
     }
 
     /// Host seat control (seat/token-addressed — the friends-table model).
@@ -2091,7 +2485,7 @@ mod tests {
     #[tokio::test]
     async fn assign_seat_places_by_token_moves_and_swaps() {
         let s = session(SessionKind::TeacherSet, SeatPolicy::Manual, 1);
-        s.register_conn("tok1", "g1", "Ann").await;
+        s.register_conn("tok1", "g1", "Ann", false).await;
         s.place("g1", "Ann").await; // waiting (manual)
 
         // Place-by-token: seat the waiter's connection at South.
@@ -2113,7 +2507,7 @@ mod tests {
         assert_eq!(seated_at(&s, "g1").await, Some(("s1-t1".into(), North)));
 
         // A second connection seated at South, then move North→South SWAPS.
-        s.register_conn("tok2", "g2", "Ben").await;
+        s.register_conn("tok2", "g2", "Ben", false).await;
         s.assign_seat(Some("s1-t1"), Some(South), None, Some("tok2"), false)
             .await
             .unwrap();
@@ -2140,9 +2534,9 @@ mod tests {
         // zombie seat); a disconnected connection with no seat is dropped so a
         // same-name rejoin doesn't pile up duplicate ghost kibitzers.
         let s = session(SessionKind::Adhoc, SeatPolicy::Manual, 1);
-        s.register_conn("seated", "g1", "Doc").await;
-        s.register_conn("ghost", "g2", "Doc").await; // stale, seatless
-        s.register_conn("live", "g3", "Snow").await; // connected waiter
+        s.register_conn("seated", "g1", "Doc", false).await;
+        s.register_conn("ghost", "g2", "Doc", false).await; // stale, seatless
+        s.register_conn("live", "g3", "Snow", false).await; // connected waiter
         s.assign_seat(Some("s1-t1"), Some(North), None, Some("seated"), false)
             .await
             .unwrap();
@@ -2190,7 +2584,7 @@ mod tests {
     async fn remove_leaves_seat_empty_seat_a_bot_toggles() {
         use std::time::Instant;
         let s = session(SessionKind::Adhoc, SeatPolicy::Manual, 1);
-        s.register_conn("tok1", "g1", "Ann").await;
+        s.register_conn("tok1", "g1", "Ann", false).await;
         s.assign_seat(Some("s1-t1"), Some(South), None, Some("tok1"), false)
             .await
             .unwrap();
@@ -2223,7 +2617,7 @@ mod tests {
     #[tokio::test]
     async fn kick_removes_person_entirely_seat_becomes_bot() {
         let s = session(SessionKind::Adhoc, SeatPolicy::Manual, 1);
-        s.register_conn("tok1", "g1", "Ann").await;
+        s.register_conn("tok1", "g1", "Ann", false).await;
         s.assign_seat(Some("s1-t1"), Some(South), None, Some("tok1"), false)
             .await
             .unwrap();
@@ -2259,7 +2653,7 @@ mod tests {
     #[tokio::test]
     async fn one_connection_can_hold_multiple_seats() {
         let s = session(SessionKind::Adhoc, SeatPolicy::Manual, 1);
-        s.register_conn("tok1", "g1", "Ann").await;
+        s.register_conn("tok1", "g1", "Ann", false).await;
         s.assign_seat(Some("s1-t1"), Some(South), None, Some("tok1"), false)
             .await
             .unwrap();
@@ -2512,8 +2906,10 @@ mod tests {
     #[tokio::test]
     async fn roster_exposes_account_id_for_members_and_null_for_guests() {
         let s = session(SessionKind::Adhoc, SeatPolicy::FirstFree, 1);
-        s.register_conn("tok-member", "u-member", "Ann Alpha").await;
-        s.register_conn("tok-guest", "guest-abc", "Bob S.").await;
+        s.register_conn("tok-member", "u-member", "Ann Alpha", false)
+            .await;
+        s.register_conn("tok-guest", "guest-abc", "Bob S.", false)
+            .await;
 
         let roster = s.roster_json().await;
         let entries = roster.as_array().expect("roster is an array");
@@ -2864,5 +3260,338 @@ mod tests {
         s.set_board_mode(BoardMode::BidOnly).await;
         assert_eq!(s.board_mode(), BoardMode::BidOnly);
         assert_eq!(s.deck_status().await.1, 2, "still board 2");
+    }
+
+    // ── Seating shapes (2026-12 class) ───────────────────────────────────────
+
+    #[test]
+    fn every_seating_key_round_trips_and_parses_as_a_string() {
+        for key in [
+            "first_free",
+            "one_per_north",
+            "one_per_east",
+            "one_per_south",
+            "one_per_west",
+            "two_per_ns",
+            "two_per_ew",
+            "pairs_ns",
+            "pairs_ew",
+            "fill_tables",
+            "manual",
+        ] {
+            let p = SeatPolicy::from_key(key).unwrap();
+            assert_eq!(p.key(), key);
+            assert_eq!(SeatPolicy::from_value(&serde_json::json!(key)).unwrap(), p);
+        }
+        assert!(SeatPolicy::from_value(&serde_json::json!("nope")).is_err());
+        // a JSON policy off the menu
+        assert_eq!(SeatPolicy::OnePerSeat(vec![North, East]).key(), "custom");
+    }
+
+    async fn place_all(s: &Session, n: usize) -> Vec<(usize, Direction)> {
+        let mut out = Vec::new();
+        for i in 0..n {
+            let p = s.place(&format!("g{i}"), &format!("P{i}")).await;
+            out.push((tidx(&p), p.seat.unwrap()));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn one_per_table_in_any_seat() {
+        for (key, seat) in [
+            ("one_per_north", North),
+            ("one_per_east", East),
+            ("one_per_west", West),
+        ] {
+            let s = session(
+                SessionKind::TeacherSet,
+                SeatPolicy::from_key(key).unwrap(),
+                2,
+            );
+            assert_eq!(
+                place_all(&s, 3).await,
+                vec![(0, seat), (1, seat), (2, seat)],
+                "{key}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn two_per_side_spreads_out_before_doubling_up() {
+        let s = session(
+            SessionKind::TeacherSet,
+            SeatPolicy::from_key("two_per_ew").unwrap(),
+            2,
+        );
+        assert_eq!(
+            place_all(&s, 5).await,
+            vec![(0, West), (1, West), (0, East), (1, East), (2, West)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gap_is_filled_before_a_table_gets_a_second_student() {
+        let s = session(
+            SessionKind::TeacherSet,
+            SeatPolicy::from_key("two_per_ns").unwrap(),
+            2,
+        );
+        place_all(&s, 2).await; // t1 S, t2 S
+                                // t1's student leaves for good
+        room_at(&s, 0).await.state.lock().await.vacate(South);
+        let p = s.place("late", "Late").await;
+        assert_eq!((tidx(&p), p.seat), (0, Some(South)), "the gap, not t2 N");
+    }
+
+    #[tokio::test]
+    async fn pairs_ew_keeps_partners_together_and_fill_tables_fills_one_table() {
+        let s = session(
+            SessionKind::TeacherSet,
+            SeatPolicy::from_key("pairs_ew").unwrap(),
+            2,
+        );
+        assert_eq!(
+            place_all(&s, 3).await,
+            vec![(0, West), (0, East), (1, West)]
+        );
+        let s = session(
+            SessionKind::TeacherSet,
+            SeatPolicy::from_key("fill_tables").unwrap(),
+            2,
+        );
+        assert_eq!(
+            place_all(&s, 5).await,
+            vec![(0, South), (0, North), (0, West), (0, East), (1, South)]
+        );
+    }
+
+    // ── reseat_all ───────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn reseat_all_moves_students_to_the_new_shape_only_when_asked() {
+        let s = session(SessionKind::TeacherSet, SeatPolicy::FirstFree, 1);
+        // four arrivals fill table 1 (auto-seated before the teacher chose)
+        place_all(&s, 4).await;
+        assert_eq!(s.table_count().await, 1);
+        // a seated teacher stays put; a dropped student keeps their seat
+        {
+            let r = room_at(&s, 0).await;
+            let mut inner = r.state.lock().await;
+            // g1 sits W under first_free; make them gone
+            inner.mark_disconnected("g1");
+        }
+        s.register_conn("t", "teach", "Teacher", true).await;
+        s.set_seat_policy(SeatPolicy::from_key("one_per_east").unwrap());
+        // changing the policy moves nobody
+        assert_eq!(seated_at(&s, "g0").await, Some(("s1-t1".into(), South)));
+        // a hand under way at table 1
+        {
+            let r = room_at(&s, 0).await;
+            let mut inner = r.state.lock().await;
+            inner
+                .apply(crate::table::Action::Call {
+                    seat: North,
+                    call: bridge_types::Call::Pass,
+                })
+                .unwrap();
+            inner.set_away("g2", true);
+        }
+        let changed = s.reseat_all().await;
+        assert!(!changed.is_empty());
+        // connected students: table order, then N, E, S, W at the old table:
+        // g2 (N), g3 (E), g0 (S) → one per table at East
+        assert_eq!(seated_at(&s, "g2").await, Some(("s1-t1".into(), East)));
+        assert_eq!(seated_at(&s, "g3").await, Some(("s1-t2".into(), East)));
+        assert_eq!(seated_at(&s, "g0").await, Some(("s1-t3".into(), East)));
+        assert_eq!(
+            seated_at(&s, "g1").await,
+            Some(("s1-t1".into(), West)),
+            "a dropped student keeps their seat"
+        );
+        // stepped away stays away
+        let r1 = room_at(&s, 0).await;
+        assert!(r1.state.lock().await.seats.get(&East).unwrap().away);
+        // the hand at table 1 starts again
+        assert_eq!(r1.state.lock().await.table.seq(), 0, "board dealt fresh");
+    }
+
+    #[tokio::test]
+    async fn reseat_all_leaves_hosts_and_an_untouched_shape_alone() {
+        let s = session(
+            SessionKind::TeacherSet,
+            SeatPolicy::from_key("one_per_south").unwrap(),
+            2,
+        );
+        place_all(&s, 2).await; // t1 S, t2 S
+        {
+            let r = room_at(&s, 0).await;
+            r.state.lock().await.try_seat(North, "owner-1", "Teach");
+        }
+        // already in shape: nothing changes
+        assert!(s.reseat_all().await.is_empty());
+        assert_eq!(
+            seated_at(&s, "owner-1").await,
+            Some(("s1-t1".into(), North))
+        );
+    }
+
+    // ── remove_table ─────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn removing_a_table_sends_its_people_to_the_lobby_and_closes_it() {
+        let s = session(
+            SessionKind::TeacherSet,
+            SeatPolicy::OnePerSeat(vec![South]),
+            2,
+        );
+        place_all(&s, 2).await; // g0 t1 S, g1 t2 S
+        s.add_lobby("w", "Watcher", Some("s1-t2".into()), true)
+            .await;
+        let t2 = room_at(&s, 1).await;
+        let mut events = t2.events.subscribe();
+        let removed = s.remove_table("s1-t2").await.unwrap();
+        assert!(removed.is_closed());
+        assert_eq!(ids(&s.rooms_snapshot().await), vec!["s1-t1"]);
+        assert!(s.find_seated("g1").await.is_none());
+        {
+            let kib = s.kibitzers.lock().await;
+            let g1 = kib.get("g1").unwrap();
+            assert!(!g1.parked, "waiting, so seat_students can place them");
+            assert_eq!(g1.room_id.as_deref(), Some("s1-t1"));
+            assert_eq!(kib.get("w").unwrap().room_id.as_deref(), Some("s1-t1"));
+        }
+        let ev: Value = serde_json::from_str(&events.recv().await.unwrap()).unwrap();
+        assert_eq!(ev["kind"], "table_removed");
+        // a closed room's bots never start
+        crate::bots::kick(removed.clone());
+        assert!(!removed
+            .bot_running
+            .load(std::sync::atomic::Ordering::SeqCst));
+        // the last table stays; unknown tables are refused
+        assert!(s.remove_table("s1-t1").await.is_err());
+        assert!(s.remove_table("s1-t9").await.is_err());
+        // new tables keep unique ids
+        assert_eq!(s.add_room().await.id, "s1-t3");
+    }
+
+    // ── Rejoin takes the seat back ───────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_rejoin_by_the_same_person_takes_back_a_still_connected_seat() {
+        let s = session(SessionKind::TeacherSet, SeatPolicy::FirstFree, 1);
+        let p = s.place("u1", "Ann").await;
+        assert_eq!(p.seat, Some(South));
+        // old tab still connected; a new connection by the same user
+        s.register_conn("old", "u1", "Ann", false).await;
+        s.register_conn("new", "u1", "Ann", false).await;
+        let p2 = s.place("u1", "Ann").await;
+        assert_eq!((tidx(&p2), p2.seat, p2.superseded), (0, Some(South), None));
+        assert!(!s.is_registered("old").await, "the stale hold is dropped");
+        assert!(s.is_registered("new").await);
+        assert_eq!(room_at(&s, 0).await.state.lock().await.seats.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_guest_in_a_new_tab_takes_back_their_seat_by_name() {
+        let s = session(SessionKind::TeacherSet, SeatPolicy::FirstFree, 1);
+        s.place("guest-a", "Bob").await; // South, still connected
+        s.register_conn("old", "guest-a", "Bob", false).await;
+        let p = s.place("guest-b", "Bob").await;
+        assert_eq!(p.seat, Some(South));
+        assert_eq!(p.superseded.as_deref(), Some("guest-a"));
+        assert_eq!(
+            seated_at(&s, "guest-b").await,
+            Some(("s1-t1".into(), South))
+        );
+        s.supersede("new", "guest-a").await;
+        assert!(!s.is_registered("old").await);
+        // members with the same name are different people: a live seat stays
+        let s = session(SessionKind::TeacherSet, SeatPolicy::FirstFree, 1);
+        s.place("u-1", "Pat").await;
+        let p = s.place("u-2", "Pat").await;
+        assert_eq!(p.superseded, None);
+        assert_eq!(seated_at(&s, "u-1").await, Some(("s1-t1".into(), South)));
+        assert_eq!(seated_at(&s, "u-2").await, Some(("s1-t1".into(), West)));
+    }
+
+    #[tokio::test]
+    async fn a_guest_in_a_new_tab_takes_back_their_lobby_place() {
+        let s = session(SessionKind::TeacherSet, SeatPolicy::FirstFree, 1);
+        s.set_wait_to_seat(true);
+        s.place("guest-a", "Bob").await;
+        let p = s.place("guest-b", "Bob").await;
+        assert_eq!((p.seat, p.superseded.as_deref()), (None, Some("guest-a")));
+        let kib = s.kibitzers.lock().await;
+        assert!(kib.contains_key("guest-b") && !kib.contains_key("guest-a"));
+    }
+
+    // ── Peeks ────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn peek_ids_are_rate_limited_per_student_and_expire() {
+        let mut book = PeekBook::default();
+        let t0 = Instant::now();
+        let id = book.issue("ann", t0).unwrap();
+        assert_eq!(
+            book.issue("ann", t0 + Duration::from_secs(1)),
+            Err("rate_limited")
+        );
+        assert!(book.issue("ben", t0).is_ok(), "another student is fine");
+        // only Ann may answer, a few times, within the minute
+        assert!(!book.accept(&id, "ben", t0));
+        assert!(!book.accept("made-up", "ann", t0));
+        for _ in 0..PEEK_SHOTS_PER_ID {
+            assert!(book.accept(&id, "ann", t0 + Duration::from_secs(5)));
+        }
+        assert!(
+            !book.accept(&id, "ann", t0 + Duration::from_secs(5)),
+            "used up"
+        );
+        let id2 = book.issue("ann", t0 + Duration::from_secs(3)).unwrap();
+        assert!(!book.accept(&id2, "ann", t0 + Duration::from_secs(3) + PEEK_TTL));
+    }
+
+    #[test]
+    fn too_many_open_peeks_are_refused() {
+        let mut book = PeekBook::default();
+        let t0 = Instant::now();
+        for i in 0..PEEK_MAX_OPEN {
+            book.issue(&format!("s{i}"), t0).unwrap();
+        }
+        assert_eq!(book.issue("one-more", t0), Err("rate_limited"));
+        assert!(
+            book.issue("one-more", t0 + PEEK_TTL).is_ok(),
+            "old ones lapse"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peek_goes_to_the_students_connections_only_if_they_are_here() {
+        let s = session(SessionKind::TeacherSet, SeatPolicy::FirstFree, 1);
+        assert_eq!(s.request_peek("u1").await, Err("not_here"));
+        s.register_conn("t", "teach", "Teacher", true).await;
+        assert_eq!(s.request_peek("teach").await, Err("not_here"), "not a host");
+        s.register_conn("a", "u1", "Ann", false).await;
+        let mut notices = s.notify.subscribe();
+        let id = s.request_peek("u1").await.unwrap();
+        assert_eq!(notices.recv().await.unwrap(), format!("{PEEK}{id}:u1"));
+        assert!(s.accept_peek_shot(&id, "u1"));
+        assert_eq!(s.sub_of_token("a").await.as_deref(), Some("u1"));
+    }
+
+    #[tokio::test]
+    async fn a_seated_students_sub_is_found_by_table_and_seat() {
+        let s = session(
+            SessionKind::TeacherSet,
+            SeatPolicy::OnePerSeat(vec![South]),
+            2,
+        );
+        s.place("g1", "Ann").await;
+        s.place("g2", "Ben").await;
+        assert_eq!(s.sub_at_seat("s1-t1", South).await.as_deref(), Some("g1"));
+        assert_eq!(s.sub_at_seat("s1-t2", South).await.as_deref(), Some("g2"));
+        assert_eq!(s.sub_at_seat("s1-t1", North).await, None, "a bot's seat");
+        assert_eq!(s.sub_at_seat("s1-t9", South).await, None, "no such table");
     }
 }
