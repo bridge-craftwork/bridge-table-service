@@ -58,25 +58,75 @@ class shows its ink again.
 ## Service → everyone in the session
 
 - On join (if something is on stage, the class video is on, or the class isn't at their tables) and after every `stage_doc` / `stage_end`:
-  `{"t":"stage","doc":{…}|null,"page":N,"strokes":{"<page>":[stroke,…]},"presenter":true|false,"focus":…,"video":{…}|null}`
+  `{"t":"stage","doc":{…}|null,"page":N,"strokes":{"<page>":[stroke,…]},"presenter":true|false,"focus":…,"feature":{…}|null,"video":{…}|null}`
 - Changes: `{"t":"stage_ev","kind":"page"|"stroke"|"erase"|"clear","page":N,…}`; a zoom is `{"t":"stage_ev","kind":"view","view":{…}|null}` (the snapshot carries `"view"` too). Viewers show the presenter's region, shaped like it (a landscape presenter gives a landscape view), so every screen shows what the presenter sees. The service fills in `z` (= 1/w) and `w`/`h` on every view it forwards.
   with `stroke` or `ids` as sent.
 - `{"t":"stage_ev","kind":"presenter","connected":bool}` when the presenter joins or leaves.
-- `{"t":"stage_ev","kind":"focus","focus":"present"|"screen"|"tables"}` when the class is
-  sent to the stage, the teacher's shared screen, or back to their tables (the
-  snapshot carries `"focus"` too).
+- `{"t":"stage_ev","kind":"focus","focus":"present"|"screen"|"tables"|"feature","feature":{"table":ID,"show":["N","S"]}|null}`
+  when the class is sent to the stage, the teacher's shared screen, back to
+  their tables, or to watch one featured table (the snapshot carries `"focus"`
+  and `"feature"` too; `feature` is null except while featuring).
+- `{"t":"stage_ev","kind":"feature","feature":{"table":ID,"show":[…]}}` when the
+  teacher changes which of the featured table's hands are shown.
 - `{"t":"stage_ev","kind":"video","video":{"session":"…","token":"…"}|null}` when
   the teacher's class video goes on or off (the snapshot carries `"video"` too).
 
 ## Console → service: where the class looks
 
-`{"t":"stage_focus","focus":"present"|"screen"|"tables"}`, from the teacher
+`{"t":"stage_focus","focus":"present"|"screen"|"tables"|"feature"}`, from the teacher
 console's Present | Screen | Tables switch, sends every student's page to the
-stage, the teacher's shared window, or back to their table. Students can still
+stage, the teacher's shared window, back to their table, or to a featured
+table (below). Students can still
 peek at the others. A different document on
 stage turns it to `present`; the same document again (a presenter reconnecting)
 leaves it alone; `stage_end` turns `present` to `tables`. The stage itself stays up
 across the switch, so switching back carries on where it was.
+
+## Console → service: featuring a table
+
+`{"t":"stage_focus","focus":"feature","table":ID,"show"?:["N","S"]}` features one
+table: everyone not playing at it watches its live play instead of their own
+table, which simply waits (nothing pauses on the service; bots at a table
+where no one is present rest as usual). The players at the featured table carry
+on as normal; they see from the focus event that they are featured. `show` is
+the hands the watching class sees face up, any subset of N, E, S, W
+(deduplicated, sent back in N, E, S, W order); it defaults to N and S. A table
+not in the session is `{"t":"error","code":"bad_table"}`, a bad list `bad_show`,
+both to the console only.
+
+`{"t":"stage_feature_show","show":[…]}` changes the shown hands while featuring
+(`not_featuring` otherwise, `bad_show` on a bad list) and is announced as
+`kind:"feature"` above.
+
+Any other focus stops featuring, as does a new document on stage (that turns
+the focus to `present`). Removing the featured table (`remove_table`) turns the
+focus back to `tables` with the usual focus event; closing the session drops
+the stage altogether.
+
+### The featured stream
+
+Every session connection that isn't a host and isn't seated at the featured
+table (players at other tables, and people waiting or watching in the lobby)
+is sent the featured table's own stream, each frame wrapped:
+
+- `{"t":"featured","table":ID,"frame":{"t":"snapshot",…}}`: the table's full
+  snapshot (the same one a kibitzing teacher gets, all four hands; the client
+  shows only the hands in `show`), when featuring starts, right after the
+  welcome / snapshot / stage frames of a connection that joins while
+  featuring, and again whenever that connection falls behind.
+- `{"t":"featured","table":ID,"frame":{"t":"event",…}}`: each of that table's
+  events as its players get them (bids, cards, claims, seat and roster
+  updates, `board_advanced`, `board_complete`, `table_removed`, …). None of
+  these is private to a seat: the display relay and peeks travel on other
+  channels and are not forwarded.
+- `{"t":"featured","table":null}`: stop watching (featuring ended, moved to
+  another table, which then follows with its own snapshot, or this person was
+  seated at the featured table). Someone moved off the featured table starts
+  getting it.
+
+The console doesn't get it (it kibitzes the table with `{"t":"kibitz"}`) unless
+its hello carried `"watch_featured":true`, which the class recorder sends so it
+records what a student sees.
 
 ## Console → service: the class video
 

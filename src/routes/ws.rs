@@ -9,7 +9,10 @@
 //!                    "bot_mode":"real"|"random"|"rules"; optional
 //!                    "as_player":true lets the session owner join SEATED
 //!                    (host-as-player) instead of the see-all controller,
-//!                    keeping the host-control frames from their seat), then
+//!                    keeping the host-control frames from their seat;
+//!                    optional "watch_featured":true makes a console
+//!                    connection (the class recorder) get the featured
+//!                    stream like a student), then
 //!                    {"t":"bid","call":"1H"} | {"t":"play","card":"SA"} |
 //!                    {"t":"undo","to_seq":N} | {"t":"pong"} |
 //!                    {"t":"claim","seat"?:"S","tricks":N,"plays_seen":K}
@@ -47,6 +50,16 @@
 //!                    {"t":"claim_ruling","table"?:ID,"seat":"S","tricks":N,
 //!                        "plays_seen":K}  (teacher-directed claim, unchecked) |
 //!                    {"t":"kibitz","table":ID} |
+//!                    stage (docs/stage-protocol.md; console only):
+//!                    {"t":"stage_pair"} | {"t":"stage_end"} |
+//!                    {"t":"stage_video","video":{…}|null} |
+//!                    {"t":"stage_focus","focus":"present"|"screen"|"tables"} |
+//!                    {"t":"stage_focus","focus":"feature","table":ID,
+//!                        "show"?:["N","S"]}  (feature a table: everyone not
+//!                        playing there watches it; errors `bad_table`,
+//!                        `bad_show`) |
+//!                    {"t":"stage_feature_show","show":["N","E","S","W"]}
+//!                        (the featured table's hands shown; `not_featuring`) |
 //!                    {"t":"bid","table"?:ID,"call":"2H"} |
 //!                    {"t":"play","table"?:ID,"card":"SQ"}  (for the seat on
 //!                        turn: a bot off the lesson, an absent player) |
@@ -121,6 +134,11 @@
 //!                    {"t":"peek","id":ID} (see peek_shot above);
 //!                    {"t":"display"…} (as sent, stamped with "from" and
 //!                    "at") and {"t":"display_state","items":[…]} on join;
+//!                    {"t":"stage"…} / {"t":"stage_ev"…} (the stage);
+//!                    {"t":"featured","table":ID,"frame":{…}} (while a table
+//!                    is featured, to non-host connections not seated there:
+//!                    that table's snapshot, then each of its events, as
+//!                    FRAME) and {"t":"featured","table":null} when it stops;
 //!                    {"t":"error"…}; {"t":"ping"}
 //!
 //! Routing: the verified ticket's `session_id` selects a live session
@@ -392,6 +410,27 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
     if !send_display_state(&mut tx, &session, is_host, Some(&room.id), &seats).await {
         return;
     }
+    // A featured table's play, for everyone who isn't playing at it (hosts
+    // kibitz instead). Re-checked whenever the stage or our seat changes.
+    let mut featured = FeaturedFeed::default();
+    macro_rules! sync_featured {
+        () => {{
+            let want = if is_host {
+                None
+            } else {
+                featured_target(
+                    &stage,
+                    &session,
+                    (!seats.is_empty()).then_some(room.id.as_str()),
+                )
+                .await
+            };
+            featured.sync(&mut tx, &session, want).await
+        }};
+    }
+    if !sync_featured!() {
+        return;
+    }
 
     loop {
         tokio::select! {
@@ -450,6 +489,8 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
                                 }
                             }
                         }
+                        // seated at the featured table now, or moved off it
+                        if !sync_featured!() { break; }
                     }
                     // The host kicked this person off the table entirely.
                     Ok(m) if m.strip_prefix("KICK:").is_some_and(|s| s == ticket.sub) => break,
@@ -480,6 +521,10 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
             }
             staged = stage_events.recv() => {
                 if !forward_stage(&mut tx, &stage, staged).await { break; }
+                if !sync_featured!() { break; }
+            }
+            got = featured.recv() => {
+                if !featured.forward(&mut tx, &session, got).await { break; }
             }
             shown = display_events.recv() => {
                 if !forward_display(&mut tx, &session, shown, is_host, Some(&room.id), &seats).await { break; }
@@ -528,7 +573,11 @@ async fn handle_player(socket: WebSocket, state: SharedState, session: Arc<Sessi
                 // seating, bots) dispatch to the same handler the console uses.
                 // A seated host isn't kibitzing, so pass no kibitz room.
                 let reply = if is_host && is_host_control(&v) {
-                    handle_teacher_msg(&session, None, &ticket, &v).await
+                    let reply = handle_teacher_msg(&session, None, &ticket, &v).await;
+                    if v["t"].as_str() == Some("remove_table") {
+                        drop_missing_feature(&stage, &session).await;
+                    }
+                    reply
                 } else {
                     handle_client_msg(&room, Some(&session), &ticket, &seats, &v).await
                 };
@@ -772,6 +821,17 @@ async fn handle_teacher(
     if !send_display_state(&mut tx, &session, true, None, &[]).await {
         return;
     }
+    // The console kibitzes the featured table itself; a connection that said
+    // `"watch_featured":true` in its hello (the class recorder) is sent it
+    // like a student in the lobby.
+    let watch_featured = hello.watch_featured;
+    let mut featured = FeaturedFeed::default();
+    if watch_featured {
+        let want = featured_target(&stage, &session, None).await;
+        if !featured.sync(&mut tx, &session, want).await {
+            return;
+        }
+    }
 
     loop {
         tokio::select! {
@@ -798,6 +858,13 @@ async fn handle_teacher(
             }
             staged = stage_events.recv() => {
                 if !forward_stage(&mut tx, &stage, staged).await { break; }
+                if watch_featured {
+                    let want = featured_target(&stage, &session, None).await;
+                    if !featured.sync(&mut tx, &session, want).await { break; }
+                }
+            }
+            got = featured.recv() => {
+                if !featured.forward(&mut tx, &session, got).await { break; }
             }
             shown = display_events.recv() => {
                 if !forward_display(&mut tx, &session, shown, true, None, &[]).await { break; }
@@ -871,17 +938,24 @@ async fn handle_teacher(
                             let _ = stage.tx.send(frame);
                         }
                     }
-                    // The Present | Screen | Tables switch: where the whole class looks.
+                    // The Present | Screen | Tables | Feature switch: where the whole class looks.
                     Some("stage_focus") => {
+                        if let Some(err) = set_stage_focus(&stage, &session, &v).await {
+                            if tx.send(Message::Text(err)).await.is_err() { break; }
+                        }
+                    }
+                    // Which of the featured table's hands the class sees.
+                    Some("stage_feature_show") => {
                         let mut st = stage.state.lock().await;
-                        match crate::stage::set_focus(&mut st, &v) {
+                        match crate::stage::set_feature_show(&mut st, &v) {
                             Ok(frame) => {
                                 drop(st);
                                 let _ = stage.tx.send(frame);
                             }
                             Err(code) => {
                                 drop(st);
-                                let _ = tx.send(Message::Text(err_msg(code, "stage_focus.focus must be present, screen or tables"))).await;
+                                let msg = if code == "not_featuring" { "no table is featured" } else { "show must be a list of N, E, S, W" };
+                                if tx.send(Message::Text(err_msg(code, msg))).await.is_err() { break; }
                             }
                         }
                     }
@@ -921,7 +995,11 @@ async fn handle_teacher(
                         }
                     }
                     _ => {
-                        if let Some(reply) = handle_teacher_msg(&session, kibitz.as_ref(), &ticket, &v).await {
+                        let reply = handle_teacher_msg(&session, kibitz.as_ref(), &ticket, &v).await;
+                        if v["t"].as_str() == Some("remove_table") {
+                            drop_missing_feature(&stage, &session).await;
+                        }
+                        if let Some(reply) = reply {
                             if tx.send(Message::Text(reply)).await.is_err() {
                                 break;
                             }
@@ -1104,6 +1182,180 @@ async fn forward_stage(
             tx.send(Message::Text(snap)).await.is_ok()
         }
         Err(_) => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A featured table (stage focus "feature"): its live play, to everyone else
+// ---------------------------------------------------------------------------
+
+/// The table a connection should watch as the featured one: the featured
+/// table, unless nothing is featured or the connection plays there.
+/// `seated_at` is the table the connection holds seats at (None for someone
+/// waiting in the lobby, a kibitzer, or the console).
+async fn featured_target(
+    stage: &crate::stage::StageRoom,
+    session: &Session,
+    seated_at: Option<&str>,
+) -> Option<Arc<Room>> {
+    let table = {
+        let s = stage.state.lock().await;
+        crate::stage::featured_table(&s)
+    }?;
+    if seated_at == Some(table.as_str()) {
+        return None;
+    }
+    session.room_by_id(&table).await
+}
+
+/// `{"t":"featured","table":ID,"frame":FRAME}`; FRAME is already JSON.
+fn featured_frame(table: &str, frame: &str) -> String {
+    format!(
+        r#"{{"t":"featured","table":{},"frame":{frame}}}"#,
+        json!(table)
+    )
+}
+
+/// One connection's copy of the featured table's stream: a fresh snapshot
+/// when it starts (or falls behind), then that table's events, each wrapped
+/// in a `featured` frame. Room events carry nothing private to a seat (the
+/// snapshot already holds every hand; the display relay and peeks travel on
+/// other channels), so they are passed on as they are.
+#[derive(Default)]
+struct FeaturedFeed {
+    room: Option<Arc<Room>>,
+    events: Option<tokio::sync::broadcast::Receiver<String>>,
+}
+
+impl FeaturedFeed {
+    /// Watch `want` (or nothing). Moving off a table sends
+    /// `{"t":"featured","table":null}`; starting on one sends its wrapped
+    /// snapshot. Returns false when the socket is gone.
+    async fn sync<S>(&mut self, tx: &mut S, session: &Session, want: Option<Arc<Room>>) -> bool
+    where
+        S: futures_util::Sink<Message> + Unpin,
+    {
+        if self.room.as_ref().map(|r| &r.id) == want.as_ref().map(|r| &r.id) {
+            return true;
+        }
+        if self.room.take().is_some() {
+            self.events = None;
+            let off = json!({ "t": "featured", "table": null }).to_string();
+            if tx.send(Message::Text(off)).await.is_err() {
+                return false;
+            }
+        }
+        let Some(room) = want else { return true };
+        self.events = Some(room.events.subscribe());
+        self.room = Some(room);
+        self.send_snapshot(tx, session).await
+    }
+
+    async fn send_snapshot<S>(&self, tx: &mut S, session: &Session) -> bool
+    where
+        S: futures_util::Sink<Message> + Unpin,
+    {
+        let Some(room) = &self.room else { return true };
+        let roster = session.roster_json().await;
+        let snap = {
+            let inner = room.state.lock().await;
+            snapshot_msg(&room.id, &inner, &roster)
+        };
+        tx.send(Message::Text(featured_frame(&room.id, &snap)))
+            .await
+            .is_ok()
+    }
+
+    /// The next event from the featured table (never, while there is none).
+    async fn recv(&mut self) -> Result<String, tokio::sync::broadcast::error::RecvError> {
+        recv_opt(&mut self.events).await
+    }
+
+    /// Pass one featured-table event on. RESYNC or falling behind sends a
+    /// fresh snapshot. Returns false when the socket is gone.
+    async fn forward<S>(
+        &mut self,
+        tx: &mut S,
+        session: &Session,
+        got: Result<String, tokio::sync::broadcast::error::RecvError>,
+    ) -> bool
+    where
+        S: futures_util::Sink<Message> + Unpin,
+    {
+        use tokio::sync::broadcast::error::RecvError;
+        let Some(room) = &self.room else { return true };
+        match got {
+            Ok(msg) if msg == RESYNC => self.send_snapshot(tx, session).await,
+            Ok(msg) => tx
+                .send(Message::Text(featured_frame(&room.id, &msg)))
+                .await
+                .is_ok(),
+            Err(RecvError::Lagged(_)) => self.send_snapshot(tx, session).await,
+            Err(RecvError::Closed) => {
+                self.events = None;
+                true
+            }
+        }
+    }
+}
+
+/// The console's `stage_focus`. Featuring checks the table is in this
+/// session (`bad_table` otherwise). Returns an error frame for the console.
+async fn set_stage_focus(
+    stage: &crate::stage::StageRoom,
+    session: &Session,
+    v: &Value,
+) -> Option<String> {
+    if v["focus"].as_str() == Some("feature") {
+        let known = match v["table"].as_str() {
+            Some(t) => session.room_by_id(t).await.is_some(),
+            None => false,
+        };
+        if !known {
+            return Some(err_msg(
+                "bad_table",
+                "stage_focus.table must be a table in this session",
+            ));
+        }
+    }
+    let result = {
+        let mut st = stage.state.lock().await;
+        crate::stage::set_focus(&mut st, v)
+    };
+    match result {
+        Ok(frame) => {
+            let _ = stage.tx.send(frame);
+            None
+        }
+        Err(code) => Some(err_msg(
+            code,
+            match code {
+                "bad_show" => "show must be a list of N, E, S, W",
+                "bad_table" => "stage_focus.table must be a table in this session",
+                _ => "stage_focus.focus must be present, screen, tables or feature",
+            },
+        )),
+    }
+}
+
+/// If the featured table is no longer in the session (the teacher removed
+/// it), the class goes back to their tables, with the usual focus event.
+async fn drop_missing_feature(stage: &crate::stage::StageRoom, session: &Session) {
+    let Some(table) = ({
+        let s = stage.state.lock().await;
+        crate::stage::featured_table(&s)
+    }) else {
+        return;
+    };
+    if session.room_by_id(&table).await.is_some() {
+        return;
+    }
+    let ev = {
+        let mut s = stage.state.lock().await;
+        crate::stage::unfeature(&mut s, &table)
+    };
+    if let Some(ev) = ev {
+        let _ = stage.tx.send(ev);
     }
 }
 
@@ -1793,6 +2045,10 @@ struct Hello {
     /// Optional `"seat":"N|E|S|W"` — the `?seat=` invite link. Under Manual
     /// policy a free requested seat is taken directly instead of waiting.
     requested_seat: Option<Direction>,
+    /// Set iff the hello carried `"watch_featured": true`: a console
+    /// connection (the class recorder) that is sent a featured table's play
+    /// like a student in the lobby. Players get it regardless.
+    watch_featured: bool,
 }
 
 /// What the first frame asked for.
@@ -1845,6 +2101,7 @@ async fn wait_for_hello(socket: &mut WebSocket, state: &SharedState) -> Option<F
             ticket,
             bot_override: v["bot"].as_str().and_then(crate::rooms::BotMode::parse),
             as_player: v["as_player"].as_bool().unwrap_or(false),
+            watch_featured: v["watch_featured"].as_bool().unwrap_or(false),
             requested_seat: v["seat"]
                 .as_str()
                 .and_then(|s| s.chars().next())
@@ -2536,5 +2793,176 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    type Sent = Arc<std::sync::Mutex<Vec<Message>>>;
+
+    /// A sink that keeps what is sent, to stand in for a socket.
+    fn collector() -> (
+        std::pin::Pin<
+            Box<dyn futures_util::Sink<Message, Error = std::convert::Infallible> + Send>,
+        >,
+        Sent,
+    ) {
+        let sent: Sent = Default::default();
+        let keep = sent.clone();
+        let sink = futures_util::sink::unfold((), move |(), m: Message| {
+            let keep = keep.clone();
+            async move {
+                keep.lock().unwrap().push(m);
+                Ok::<_, std::convert::Infallible>(())
+            }
+        });
+        (Box::pin(sink), sent)
+    }
+
+    fn texts(sent: &Sent) -> Vec<Value> {
+        sent.lock()
+            .unwrap()
+            .drain(..)
+            .map(|m| match m {
+                Message::Text(t) => serde_json::from_str(&t).unwrap(),
+                other => panic!("not text: {other:?}"),
+            })
+            .collect()
+    }
+
+    fn a_stage() -> crate::stage::Stage {
+        let dir = std::env::temp_dir().join(format!("ws-feature-{}", std::process::id()));
+        crate::stage::Stage::new(dir)
+    }
+
+    #[tokio::test]
+    async fn a_featured_table_streams_to_everyone_not_playing_there() {
+        let s = class();
+        s.add_room().await; // s-t1 and s-t2
+        let stage = a_stage().room("s").await;
+        let owner = student("owner");
+
+        // featuring an unknown table is refused, to the console only
+        let err = set_stage_focus(
+            &stage,
+            &s,
+            &json!({"t":"stage_focus","focus":"feature","table":"s-t9"}),
+        )
+        .await
+        .unwrap();
+        assert!(err.contains("bad_table"));
+        let mut stage_rx = stage.tx.subscribe();
+        assert!(set_stage_focus(
+            &stage,
+            &s,
+            &json!({"t":"stage_focus","focus":"feature","table":"s-t1"})
+        )
+        .await
+        .is_none());
+        let ev: Value = serde_json::from_str(&stage_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ev["focus"], "feature");
+        assert_eq!(ev["feature"], json!({"table":"s-t1","show":["N","S"]}));
+
+        // who watches: someone in the lobby and a player at another table;
+        // a player at the featured table doesn't
+        let featured = s.room_by_id("s-t1").await.unwrap();
+        for at in [None, Some("s-t2")] {
+            let want = featured_target(&stage, &s, at).await.unwrap();
+            assert_eq!(want.id, "s-t1");
+        }
+        assert!(featured_target(&stage, &s, Some("s-t1")).await.is_none());
+
+        // the stream: a wrapped snapshot, then each event wrapped
+        let mut feed = FeaturedFeed::default();
+        let (mut tx, sent) = collector();
+        let want = featured_target(&stage, &s, None).await;
+        assert!(feed.sync(&mut tx, &s, want).await);
+        let got = texts(&sent);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0]["t"].as_str(), got[0]["table"].as_str()),
+            (Some("featured"), Some("s-t1"))
+        );
+        assert_eq!(got[0]["frame"]["t"], "snapshot");
+        assert_eq!(got[0]["frame"]["table_id"], "s-t1");
+        // the same table again sends nothing
+        let want = featured_target(&stage, &s, Some("s-t2")).await;
+        assert!(feed.sync(&mut tx, &s, want).await);
+        assert!(sent.lock().unwrap().is_empty());
+
+        featured.broadcast(json!({"t":"event","kind":"bid_made","call":"1H"}).to_string());
+        let ev = feed.recv().await;
+        assert!(feed.forward(&mut tx, &s, ev).await);
+        let got = texts(&sent);
+        assert_eq!(got[0]["t"], "featured");
+        assert_eq!(got[0]["table"], "s-t1");
+        assert_eq!(
+            got[0]["frame"],
+            json!({"t":"event","kind":"bid_made","call":"1H"})
+        );
+        // RESYNC → a fresh wrapped snapshot
+        featured.broadcast_resync();
+        let ev = feed.recv().await;
+        assert!(feed.forward(&mut tx, &s, ev).await);
+        assert_eq!(texts(&sent)[0]["frame"]["t"], "snapshot");
+
+        // the shown hands change
+        {
+            let mut st = stage.state.lock().await;
+            crate::stage::set_feature_show(&mut st, &json!({"show":["E","W","N","S"]})).unwrap();
+            assert_eq!(st.feature.as_ref().unwrap().show, vec!['N', 'E', 'S', 'W']);
+        }
+        // moving the feature: off the old table, onto the new
+        assert!(set_stage_focus(
+            &stage,
+            &s,
+            &json!({"t":"stage_focus","focus":"feature","table":"s-t2"})
+        )
+        .await
+        .is_none());
+        let want = featured_target(&stage, &s, None).await;
+        assert!(feed.sync(&mut tx, &s, want).await);
+        let got = texts(&sent);
+        assert_eq!(got[0], json!({"t":"featured","table":null}));
+        assert_eq!(got[1]["table"], "s-t2");
+        assert_eq!(got[1]["frame"]["table_id"], "s-t2");
+
+        // turning it off: table null, and nothing more
+        set_stage_focus(&stage, &s, &json!({"t":"stage_focus","focus":"tables"})).await;
+        let want = featured_target(&stage, &s, None).await;
+        assert!(want.is_none());
+        assert!(feed.sync(&mut tx, &s, want).await);
+        assert_eq!(texts(&sent), vec![json!({"t":"featured","table":null})]);
+
+        // removing the featured table sends the class back to their tables
+        set_stage_focus(
+            &stage,
+            &s,
+            &json!({"t":"stage_focus","focus":"feature","table":"s-t2"}),
+        )
+        .await;
+        while stage_rx.try_recv().is_ok() {}
+        assert!(handle_teacher_msg(
+            &s,
+            None,
+            &owner,
+            &json!({"t":"remove_table","table":"s-t2"})
+        )
+        .await
+        .is_none());
+        drop_missing_feature(&stage, &s).await;
+        let ev: Value = serde_json::from_str(&stage_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            (ev["focus"].as_str(), &ev["feature"]),
+            (Some("tables"), &Value::Null)
+        );
+        assert_eq!(stage.state.lock().await.focus, crate::stage::Focus::Tables);
+        // and with a table still there, nothing happens
+        set_stage_focus(
+            &stage,
+            &s,
+            &json!({"t":"stage_focus","focus":"feature","table":"s-t1"}),
+        )
+        .await;
+        while stage_rx.try_recv().is_ok() {}
+        drop_missing_feature(&stage, &s).await;
+        assert!(stage_rx.try_recv().is_err());
     }
 }

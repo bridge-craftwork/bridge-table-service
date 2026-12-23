@@ -61,6 +61,9 @@ pub struct StageState {
     /// stage down turns it back. Students can still peek at the others; this
     /// is where everyone is sent.
     pub focus: Focus,
+    /// The featured table and the hands the watching class sees, set only
+    /// while `focus` is `Feature` (every other focus clears it).
+    pub feature: Option<Feature>,
     /// The class video: `{"session": Zoom session name, "token": participant
     /// token}`, or None while the teacher's video is off.
     pub video: Option<Value>,
@@ -74,17 +77,113 @@ pub enum Focus {
     Present,
     /// The teacher's shared window, through the class video.
     Screen,
+    /// One table's live play, featured: everyone not playing at it watches it.
+    Feature,
 }
 
-/// The console's switch: `{"t":"stage_focus","focus":"present"|"screen"|"tables"}`.
+/// The featured table: its id and the hands the watching class sees face up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Feature {
+    pub table: String,
+    /// Seats whose hands are shown, a subset of N, E, S, W in that order.
+    pub show: Vec<char>,
+}
+
+/// The hands shown when the console doesn't say: North and South.
+pub const DEFAULT_SHOW: [char; 2] = ['N', 'S'];
+
+/// A `show` list: any subset of "N", "E", "S", "W" (either case), deduplicated
+/// and put in N, E, S, W order. Anything else is `bad_show`.
+pub fn parse_show(v: &Value) -> Result<Vec<char>, &'static str> {
+    let list = v.as_array().ok_or("bad_show")?;
+    let mut on = [false; 4];
+    for x in list {
+        let seat = x.as_str().ok_or("bad_show")?;
+        let i = match seat.to_ascii_uppercase().as_str() {
+            "N" => 0,
+            "E" => 1,
+            "S" => 2,
+            "W" => 3,
+            _ => return Err("bad_show"),
+        };
+        on[i] = true;
+    }
+    Ok(['N', 'E', 'S', 'W']
+        .into_iter()
+        .zip(on)
+        .filter_map(|(c, on)| on.then_some(c))
+        .collect())
+}
+
+/// The console's switch: `{"t":"stage_focus","focus":"present"|"screen"|"tables"}`,
+/// or `{"focus":"feature","table":ID,"show"?:["N","S"]}` to feature a table
+/// (the caller checks the table is in the session; `show` defaults to N and S).
+/// Any focus but `feature` clears the featured table.
 pub fn set_focus(s: &mut StageState, v: &Value) -> Result<String, &'static str> {
-    s.focus = match v["focus"].as_str() {
-        Some("present") => Focus::Present,
-        Some("screen") => Focus::Screen,
-        Some("tables") => Focus::Tables,
+    let (focus, feature) = match v["focus"].as_str() {
+        Some("present") => (Focus::Present, None),
+        Some("screen") => (Focus::Screen, None),
+        Some("tables") => (Focus::Tables, None),
+        Some("feature") => {
+            let table = v["table"]
+                .as_str()
+                .filter(|t| !t.is_empty() && t.len() <= 64)
+                .ok_or("bad_table")?;
+            let show = match &v["show"] {
+                Value::Null => DEFAULT_SHOW.to_vec(),
+                x => parse_show(x)?,
+            };
+            (
+                Focus::Feature,
+                Some(Feature {
+                    table: table.to_string(),
+                    show,
+                }),
+            )
+        }
         _ => return Err("focus"),
     };
+    s.focus = focus;
+    s.feature = feature;
     Ok(focus_event(s))
+}
+
+/// The console changes which of the featured table's hands the class sees:
+/// `{"t":"stage_feature_show","show":["N","E","S","W"]}`. `not_featuring`
+/// unless a table is featured, `bad_show` on a bad list.
+pub fn set_feature_show(s: &mut StageState, v: &Value) -> Result<String, &'static str> {
+    let show = parse_show(&v["show"])?;
+    let f = s.feature.as_mut().ok_or("not_featuring")?;
+    f.show = show;
+    Ok(json!({ "t": "stage_ev", "kind": "feature", "feature": feature_json(s) }).to_string())
+}
+
+/// Stop featuring `table` (it was removed): the class goes back to their
+/// tables. Returns the focus event to broadcast, or None if `table` isn't the
+/// featured one.
+pub fn unfeature(s: &mut StageState, table: &str) -> Option<String> {
+    if s.feature.as_ref().map(|f| f.table.as_str()) != Some(table) {
+        return None;
+    }
+    s.focus = Focus::Tables;
+    s.feature = None;
+    Some(focus_event(s))
+}
+
+/// The featured table's id, while one is featured.
+pub fn featured_table(s: &StageState) -> Option<String> {
+    s.feature.as_ref().map(|f| f.table.clone())
+}
+
+/// `{"table":ID,"show":["N","S"]}`, or null when no table is featured.
+pub fn feature_json(s: &StageState) -> Value {
+    match &s.feature {
+        Some(f) => json!({
+            "table": f.table,
+            "show": f.show.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+        }),
+        None => Value::Null,
+    }
 }
 
 fn focus_name(s: &StageState) -> &'static str {
@@ -92,6 +191,7 @@ fn focus_name(s: &StageState) -> &'static str {
         Focus::Tables => "tables",
         Focus::Present => "present",
         Focus::Screen => "screen",
+        Focus::Feature => "feature",
     }
 }
 
@@ -132,8 +232,10 @@ pub fn worth_sending(s: &StageState) -> bool {
     s.doc.is_some() || s.video.is_some() || s.focus != Focus::Tables
 }
 
+/// `{"t":"stage_ev","kind":"focus","focus":…,"feature":{…}|null}`.
 pub fn focus_event(s: &StageState) -> String {
-    json!({ "t": "stage_ev", "kind": "focus", "focus": focus_name(s) }).to_string()
+    json!({ "t": "stage_ev", "kind": "focus", "focus": focus_name(s), "feature": feature_json(s) })
+        .to_string()
 }
 
 pub struct StageRoom {
@@ -258,6 +360,7 @@ pub fn snapshot(s: &StageState) -> String {
         "presenter": s.presenter_connected,
         "view": s.view,
         "focus": focus_name(s),
+        "feature": feature_json(s),
         "video": s.video,
     })
     .to_string()
@@ -374,6 +477,7 @@ pub fn apply(s: &mut StageState, v: &Value) -> Result<String, &'static str> {
             // again (a presenter reconnecting) leaves them where they are
             if s.doc.as_ref().map(|d| d.hash.as_str()) != Some(hash) {
                 s.focus = Focus::Present;
+                s.feature = None;
             }
             s.doc = Some(Doc {
                 hash: hash.into(),
@@ -554,6 +658,86 @@ mod tests {
             set_video(&mut s, &json!({ "video": { "session": "s" } })),
             Err("video.token")
         );
+    }
+
+    #[test]
+    fn featuring_a_table() {
+        let mut s = StageState::default();
+        let ev: Value = serde_json::from_str(
+            &set_focus(&mut s, &json!({ "focus": "feature", "table": "s-t2" })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ev,
+            json!({ "t": "stage_ev", "kind": "focus", "focus": "feature",
+                    "feature": { "table": "s-t2", "show": ["N", "S"] } })
+        );
+        assert!(worth_sending(&s), "a student joining now needs the feature");
+        let snap: Value = serde_json::from_str(&snapshot(&s)).unwrap();
+        assert_eq!(snap["focus"], "feature");
+        assert_eq!(snap["feature"]["table"], "s-t2");
+
+        // the shown hands: any subset, deduplicated, in N E S W order
+        let ev: Value = serde_json::from_str(
+            &set_feature_show(&mut s, &json!({ "show": ["w", "S", "N", "S"] })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ev,
+            json!({ "t": "stage_ev", "kind": "feature",
+                    "feature": { "table": "s-t2", "show": ["N", "S", "W"] } })
+        );
+        set_feature_show(&mut s, &json!({ "show": [] })).unwrap();
+        assert_eq!(s.feature.as_ref().unwrap().show, Vec::<char>::new());
+        assert_eq!(
+            set_feature_show(&mut s, &json!({ "show": ["X"] })),
+            Err("bad_show")
+        );
+        assert_eq!(set_feature_show(&mut s, &json!({})), Err("bad_show"));
+        // featuring with an explicit list; a bad one or no table is refused
+        set_focus(
+            &mut s,
+            &json!({ "focus": "feature", "table": "s-t1", "show": ["E", "W"] }),
+        )
+        .unwrap();
+        assert_eq!(s.feature.as_ref().unwrap().show, vec!['E', 'W']);
+        assert_eq!(
+            set_focus(&mut s, &json!({ "focus": "feature" })),
+            Err("bad_table")
+        );
+        assert_eq!(
+            set_focus(
+                &mut s,
+                &json!({ "focus": "feature", "table": "t", "show": "NS" })
+            ),
+            Err("bad_show")
+        );
+        assert_eq!(featured_table(&s).as_deref(), Some("s-t1"));
+
+        // any other focus clears it, and the event says so
+        let ev: Value =
+            serde_json::from_str(&set_focus(&mut s, &json!({ "focus": "tables" })).unwrap())
+                .unwrap();
+        assert_eq!(ev["feature"], Value::Null);
+        assert_eq!(s.feature, None);
+        assert_eq!(
+            set_feature_show(&mut s, &json!({ "show": ["N"] })),
+            Err("not_featuring")
+        );
+        let snap: Value = serde_json::from_str(&snapshot(&s)).unwrap();
+        assert_eq!(snap["feature"], Value::Null);
+
+        // a new document on stage takes the class to it
+        set_focus(&mut s, &json!({ "focus": "feature", "table": "s-t1" })).unwrap();
+        apply(&mut s, &doc_msg()).unwrap();
+        assert_eq!((s.focus, s.feature.is_none()), (Focus::Present, true));
+
+        // removing the featured table sends the class back to their tables
+        set_focus(&mut s, &json!({ "focus": "feature", "table": "s-t1" })).unwrap();
+        assert_eq!(unfeature(&mut s, "s-t9"), None);
+        let ev: Value = serde_json::from_str(&unfeature(&mut s, "s-t1").unwrap()).unwrap();
+        assert_eq!(ev["focus"], "tables");
+        assert_eq!((s.focus, s.feature.is_none()), (Focus::Tables, true));
     }
 
     #[test]
