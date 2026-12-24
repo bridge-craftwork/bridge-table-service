@@ -19,6 +19,11 @@ pub struct HotSeat {
     /// unmarked boards (random deals) as dealt, or a lone student would be the
     /// dealer on every board.
     pub marked: bool,
+    /// How many earlier boards in the set mark this same seat: the count that
+    /// "in turn" takes turns by. A lesson that swaps its hand between the
+    /// defenders (lead, third hand, lead…) would otherwise give each person
+    /// the same role every time (Rick, 2026-12-23: West always led).
+    pub turn: usize,
 }
 
 impl HotSeat {
@@ -34,7 +39,11 @@ impl HotSeat {
             .or_else(|| tag("Student"))
             .or(b.declarer)
         {
-            Some(seat) => Self { seat, marked: true },
+            Some(seat) => Self {
+                seat,
+                marked: true,
+                turn: 0,
+            },
             None => Self::dealer(dealer),
         }
     }
@@ -43,6 +52,7 @@ impl HotSeat {
         Self {
             seat: dealer,
             marked: false,
+            turn: 0,
         }
     }
 }
@@ -93,6 +103,8 @@ impl SeatHot {
     /// Seats (0-3, clockwise) to turn board `index` (0-based in the set), given
     /// the seats people hold at this table.
     pub fn rotation(&self, hot: HotSeat, people: &[Direction], index: usize) -> u8 {
+        // turns are counted per hand the file marks; unmarked boards go by position
+        let index = if hot.marked { hot.turn } else { index };
         let target = match *self {
             Self::AsDealt => return 0,
             Self::Auto => {
@@ -126,7 +138,19 @@ mod tests {
     use Direction::*;
 
     const fn marked(seat: Direction) -> HotSeat {
-        HotSeat { seat, marked: true }
+        HotSeat {
+            seat,
+            marked: true,
+            turn: 0,
+        }
+    }
+    /// The `i`th board marking `seat`.
+    const fn nth(seat: Direction, i: usize) -> HotSeat {
+        HotSeat {
+            seat,
+            marked: true,
+            turn: i,
+        }
     }
     /// Where the hot seat ends up.
     fn lands(s: SeatHot, hot: HotSeat, people: &[Direction], index: usize) -> Direction {
@@ -148,7 +172,7 @@ mod tests {
             assert_eq!(lands(SeatHot::Seat(North), marked(East), &[], i), North);
         }
         let ew = SeatHot::parse("EW").unwrap();
-        let got: Vec<_> = (0..4).map(|i| lands(ew, marked(South), &[], i)).collect();
+        let got: Vec<_> = (0..4).map(|i| lands(ew, nth(South, i), &[], i)).collect();
         assert_eq!(got, [East, West, East, West]);
     }
 
@@ -156,7 +180,7 @@ mod tests {
     fn auto_shares_the_hot_seat_among_the_people() {
         let run = |people: &[Direction]| -> Vec<Direction> {
             (0..4)
-                .map(|i| lands(SeatHot::Auto, marked(West), people, i))
+                .map(|i| lands(SeatHot::Auto, nth(West, i), people, i))
                 .collect()
         };
         assert_eq!(run(&[South]), [South; 4]);
@@ -167,6 +191,26 @@ mod tests {
         assert_eq!(run(&[South, West, North, East]), [North, East, South, West]);
         // nobody yet: as dealt
         assert_eq!(run(&[]), [West; 4]);
+    }
+
+    #[test]
+    fn in_turn_counts_each_marked_hand_separately() {
+        // a defence lesson: the opening leader's hand (W), then third hand's (E), …
+        let pbn: String = ["W", "W", "E", "W", "E", "W", "E", "E"]
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("[Board \"{}\"]\n[Dealer \"S\"]\n[Vulnerable \"None\"]\n[Deal \"N:K843.T542.J6.863 AQJ7.K.Q75.AT942 962.AJ7.KT82.J75 T5.Q9863.A943.KQ\"]\n[Student \"{s}\"]\n\n", i + 1))
+            .collect();
+        let boards = crate::sessions::parse_boards(&pbn).unwrap();
+        let turns: Vec<_> = boards.iter().map(|b| b.hot_seat.turn).collect();
+        assert_eq!(turns, [0, 1, 0, 2, 1, 3, 2, 3]);
+        let got: Vec<_> = boards
+            .iter()
+            .enumerate()
+            .map(|(i, b)| lands(SeatHot::Auto, b.hot_seat, &[East, West], i))
+            .collect();
+        // each person gets the lead's hand and third hand's in turn
+        assert_eq!(got, [East, West, East, East, West, West, East, West]);
     }
 
     #[test]

@@ -278,6 +278,13 @@ pub fn parse_boards(pbn: &str) -> Result<Vec<BoardSetup>, String> {
     if out.is_empty() {
         return Err("no boards in PBN".into());
     }
+    // number each marked hand's boards, so "in turn" goes round per hand
+    let mut seen = std::collections::HashMap::new();
+    for b in out.iter_mut().filter(|b| b.hot_seat.marked) {
+        let n = seen.entry(b.hot_seat.seat).or_insert(0usize);
+        b.hot_seat.turn = *n;
+        *n += 1;
+    }
     Ok(out)
 }
 
