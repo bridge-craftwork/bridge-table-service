@@ -225,6 +225,11 @@ pub struct Room {
     /// The teacher removed this table (`Session::remove_table`). Its keepalive
     /// loop exits and `bots::kick` does nothing from then on.
     pub closed: std::sync::atomic::AtomicBool,
+    /// The teacher's switch for this table's bots, over the session's master
+    /// Start/Stop (Shark-style): 0 = follow the master, 1 = run, 2 = stopped.
+    /// Pressing the master clears it on every table (see
+    /// `Session::set_bots_paused`).
+    pub bots_local: std::sync::atomic::AtomicU8,
 }
 
 pub struct RoomInner {
@@ -303,12 +308,39 @@ impl Room {
             bba_cache: Mutex::new(None),
             session,
             closed: std::sync::atomic::AtomicBool::new(false),
+            bots_local: std::sync::atomic::AtomicU8::new(0),
         })
     }
 
     /// True once the teacher has removed this table.
     pub fn is_closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// This table's own bot switch: None follows the session's master,
+    /// Some(true) runs, Some(false) is stopped.
+    pub fn bots_local(&self) -> Option<bool> {
+        match self.bots_local.load(std::sync::atomic::Ordering::SeqCst) {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        }
+    }
+    pub fn set_bots_local(&self, on: Option<bool>) {
+        let raw = match on {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        };
+        self.bots_local
+            .store(raw, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Whether this table's bots are stopped: its own switch, else the master.
+    pub fn bots_stopped(&self) -> bool {
+        match self.bots_local() {
+            Some(run) => !run,
+            None => self.session().is_some_and(|s| s.bots_paused()),
+        }
     }
 
     /// The owning session, if this room belongs to one (and it's alive).
