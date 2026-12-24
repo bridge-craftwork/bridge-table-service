@@ -1761,6 +1761,22 @@ async fn handle_teacher_msg(
             }
             None
         }
+        // One table's own bot switch, over the master: {t:"table_bots", table, on:true|false|null}
+        // (null: follow the master again). Pressing the master resyncs every table.
+        Some("table_bots") => {
+            let Some(room) = (match v["table"].as_str() {
+                Some(id) => session.room_by_id(id).await,
+                None => None,
+            }) else {
+                return Some(err_msg("no_table", "name a table"));
+            };
+            let on = v["on"].as_bool();
+            session.set_table_bots(&room, on).await;
+            let frame = json!({ "t": "event", "kind": "bots_paused", "on": room.bots_stopped() })
+                .to_string();
+            room.broadcast(frame);
+            None
+        }
         // Seat/token-addressed host seat control (friends-table model):
         //   {t:"assign_seat", table?, seat:<dir|null>, from?:<dir>, token?:<str>}
         //   move : from + seat        vacate : from + seat:null
@@ -1888,10 +1904,24 @@ async fn handle_teacher_msg(
             let Some(room) = room else {
                 return Some(err_msg("no_table", "name a table to bid or play for"));
             };
-            let turn = room.state.lock().await.table.fold().next_to_act;
+            let (turn, bot_seat) = {
+                let inner = room.state.lock().await;
+                let f = inner.table.fold();
+                let turn = f.next_to_act;
+                let bot = turn.is_some_and(|t| crate::bots::is_bot_seat(&inner, &f, t));
+                (turn, bot)
+            };
             let Some(turn) = turn else {
                 return Some(err_msg("rejected", "no one is on turn"));
             };
+            // Overriding a bot (Shark): this table's bots stop until the
+            // teacher starts them again here, or presses the master.
+            if bot_seat && !room.bots_stopped() {
+                session.set_table_bots(&room, Some(false)).await;
+                room.broadcast(
+                    json!({ "t": "event", "kind": "bots_paused", "on": true }).to_string(),
+                );
+            }
             handle_client_msg(&room, Some(session), ticket, &[turn], v).await
         }
         Some("undo") => {
@@ -2355,7 +2385,7 @@ async fn handle_client_msg(
             //     human at the table may trigger it (table-wide, not
             //     sender-scoped).
             let mut inner = room.state.lock().await;
-            let bots_paused = session.is_some_and(|s| s.bots_paused());
+            let bots_paused = room.bots_stopped();
             let to_seq = match v["to_seq"].as_u64() {
                 Some(n) => n as usize,
                 // Bots PAUSED: step back ONE action (any actor) so the host /

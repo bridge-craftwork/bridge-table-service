@@ -196,10 +196,15 @@ pub fn kick(room: Arc<Room>) {
     }
     tokio::spawn(async move {
         loop {
-            // Idle session (no deal loaded yet) or teacher-paused: bots stay
-            // off until loaded / resumed (roadmap §Phase 3.1/3.2).
+            // Idle session (no deal loaded yet) or stopped (the master, or this
+            // table's own switch): bots stay off until loaded / started.
             if let Some(s) = room.session() {
-                if !s.loaded().await || s.bots_paused() || room.is_closed() {
+                // the file's auction (play-only) and lead aren't the bots' calls:
+                // they go in even while the bots are stopped
+                if !s.loaded().await
+                    || room.is_closed()
+                    || (room.bots_stopped() && !forced_due(&room).await)
+                {
                     room.bot_running.store(false, Ordering::SeqCst);
                     return;
                 }
@@ -218,12 +223,21 @@ pub fn kick(room: Arc<Room>) {
     });
 }
 
+/// The file's auction (a play-only board) or its opening lead is due now.
+/// These follow the file, not the bots, so they run even at a table whose
+/// bots are stopped or with nobody seated.
+async fn forced_due(room: &Room) -> bool {
+    let inner = room.state.lock().await;
+    let f = inner.table.fold();
+    f.next_to_act.is_some() && mode_allows_bot(&inner, &f) && mode_forces_bot(&inner, &f)
+}
+
 async fn bot_turn_pending(room: &Room) -> bool {
     let inner = room.state.lock().await;
-    if unattended(room, &inner) {
+    let f = inner.table.fold();
+    if unattended(room, &inner) && !mode_forces_bot(&inner, &f) {
         return false;
     }
-    let f = inner.table.fold();
     match f.next_to_act {
         Some(seat) => {
             mode_allows_bot(&inner, &f)
@@ -236,9 +250,10 @@ async fn bot_turn_pending(room: &Room) -> bool {
 /// A class or friends table where no person holds a seat (connected, or
 /// stepped away): its bots don't bid or play for nobody. They start again
 /// when someone sits down (every seating path kicks the driver). The demo
-/// room (no session) is exempt.
+/// room (no session) is exempt, and so is a table the teacher started on its
+/// own (its switch says run: an all-bot table to watch or feature).
 fn unattended(room: &Room, inner: &crate::rooms::RoomInner) -> bool {
-    room.session.is_some() && !inner.has_people()
+    room.session.is_some() && !inner.has_people() && room.bots_local() != Some(true)
 }
 
 /// How much longer a bot must wait before leading to a new trick, so the
@@ -320,7 +335,11 @@ fn script_call(inner: &crate::rooms::RoomInner, calls: &[Call]) -> Option<Call> 
 /// bot-controlled when empty or when its human has been disconnected past
 /// the zombie-seat grace period (`seat_bot_controlled`). This is only ever
 /// asked about the seat on turn, so the on-turn grace period applies.
-fn is_bot_seat(inner: &crate::rooms::RoomInner, f: &crate::table::Folded, seat: Direction) -> bool {
+pub(crate) fn is_bot_seat(
+    inner: &crate::rooms::RoomInner,
+    f: &crate::table::Folded,
+    seat: Direction,
+) -> bool {
     let controller = match &f.contract {
         // Declarer-side seats resolve through the controller chain: human
         // declarer plays both; else a human dummy plays the hand for a bot
@@ -417,10 +436,10 @@ async fn act_once(room: &Room) -> bool {
     // what it needs. The lock is dropped before any HTTP.
     let (deal_no, pending) = {
         let inner = room.state.lock().await;
-        if unattended(room, &inner) {
+        let f = inner.table.fold();
+        if unattended(room, &inner) && !mode_forces_bot(&inner, &f) {
             return false;
         }
-        let f = inner.table.fold();
         let Some(seat) = f.next_to_act else {
             return false;
         };
@@ -1298,5 +1317,38 @@ mod tests {
         room.closed.store(true, Ordering::SeqCst);
         kick(room.clone());
         assert!(!room.bot_running.load(Ordering::SeqCst));
+    }
+
+    /// The file's auction (a play-only board) isn't the bots' to make: it goes
+    /// in with nobody seated and the class's bots stopped; the play then waits.
+    #[tokio::test]
+    async fn the_files_auction_runs_with_bots_stopped_and_nobody_seated() {
+        let pbn = "[Board \"1\"]\n[Dealer \"N\"]\n[Vulnerable \"None\"]\n[Deal \"N:K843.T542.J6.863 AQJ7.K.Q75.AT942 962.AJ7.KT82.J75 T5.Q9863.A943.KQ\"]\n[Auction \"N\"]\nPass 1C Pass 1H\nPass 2NT Pass 3NT\nPass Pass Pass\n";
+        let s = crate::sessions::Session::new(
+            "s".into(),
+            crate::sessions::SessionKind::TeacherSet,
+            "owner".into(),
+            crate::sessions::SeatPolicy::Manual,
+            crate::sessions::parse_boards(pbn).unwrap(),
+            1,
+        );
+        assert!(s.bots_paused());
+        let room = s.rooms_snapshot().await[0].clone();
+        assert!(!bot_turn_pending(&room).await, "bidding boards wait");
+        s.set_board_mode(crate::rooms::BoardMode::PlayOnly).await;
+        assert!(bot_turn_pending(&room).await);
+        assert!(forced_due(&room).await);
+        for _ in 0..12 {
+            if !act_once(&room).await {
+                break;
+            }
+        }
+        let f = room.state.lock().await.table.fold();
+        assert_eq!(f.phase, Phase::Play, "the file's auction is in");
+        assert!(!forced_due(&room).await);
+        assert!(
+            !bot_turn_pending(&room).await,
+            "the play waits for the bots"
+        );
     }
 }

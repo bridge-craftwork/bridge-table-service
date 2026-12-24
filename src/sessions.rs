@@ -593,7 +593,9 @@ impl Session {
                     SessionKind::TeacherSet => SeatHot::Auto,
                     SessionKind::Adhoc => SeatHot::AsDealt,
                 }),
-                bots_paused: std::sync::atomic::AtomicBool::new(false),
+                // A class starts with its bots stopped (Shark): the teacher
+                // starts them. A friends table's bots just play.
+                bots_paused: std::sync::atomic::AtomicBool::new(kind == SessionKind::TeacherSet),
                 deck: Mutex::new(Deck {
                     boards: Arc::new(boards),
                     label: None,
@@ -673,9 +675,7 @@ impl Session {
         }
         self.rooms.write().await.push(room.clone());
         crate::bots::ensure_keepalive(room.clone());
-        if !self.bots_paused() {
-            crate::bots::kick(room.clone());
-        }
+        crate::bots::kick(room.clone());
         self.notify_lobby();
         room
     }
@@ -711,9 +711,7 @@ impl Session {
         self.bot_mode.store(mode as u8, Ordering::SeqCst);
         for room in self.rooms_snapshot().await {
             room.set_bot_mode(mode);
-            if !self.bots_paused() {
-                crate::bots::kick(room);
-            }
+            crate::bots::kick(room);
         }
         self.notify_lobby();
     }
@@ -726,9 +724,7 @@ impl Session {
         self.file_lead.store(on, Ordering::SeqCst);
         for room in self.rooms_snapshot().await {
             room.state.lock().await.file_lead = on;
-            if !self.bots_paused() {
-                crate::bots::kick(room);
-            }
+            crate::bots::kick(room);
         }
         self.notify_lobby();
     }
@@ -815,9 +811,7 @@ impl Session {
         self.board_mode.store(mode as u8, Ordering::SeqCst);
         for room in self.rooms_snapshot().await {
             room.state.lock().await.board_mode = mode;
-            if !self.bots_paused() {
-                crate::bots::kick(room);
-            }
+            crate::bots::kick(room);
         }
         self.notify_lobby();
     }
@@ -864,15 +858,24 @@ impl Session {
     pub fn bots_paused(&self) -> bool {
         self.bots_paused.load(Ordering::SeqCst)
     }
-    /// Pause/resume bot play across all tables (Shark "Stop play"). Resume
-    /// re-kicks every table so play continues.
+    /// The master Start/Stop for every table's bots (Shark "Stop play").
+    /// Pressing it resyncs: every table's own switch goes back to following
+    /// it. Start re-kicks every table so play continues.
     pub async fn set_bots_paused(&self, on: bool) {
         self.bots_paused.store(on, Ordering::SeqCst);
-        if !on {
-            for room in self.rooms_snapshot().await {
+        for room in self.rooms_snapshot().await {
+            room.set_bots_local(None);
+            if !on {
                 crate::bots::kick(room);
             }
         }
+        self.notify_lobby();
+    }
+
+    /// One table's own bot switch (None: follow the master again).
+    pub async fn set_table_bots(&self, room: &Arc<Room>, on: Option<bool>) {
+        room.set_bots_local(on);
+        crate::bots::kick(room.clone());
         self.notify_lobby();
     }
 
@@ -2017,6 +2020,10 @@ impl Session {
                 "table_id": room.id,
                 "board_no": inner.table.board.number,
                 "board_index": inner.board_index,
+                // this table's bots: stopped (by its own switch or the master),
+                // and whether its own switch overrides the master
+                "bots_stopped": room.bots_stopped(),
+                "bots_local": room.bots_local(),
                 // Seats this table's board is turned from the file, clockwise,
                 // and where the lesson's hand sits now (null: the file names none).
                 "rotation": inner.rotation,
@@ -2866,6 +2873,33 @@ mod tests {
         assert!(s.bots_paused());
         s.set_bots_paused(false).await;
         assert!(!s.bots_paused());
+    }
+
+    #[tokio::test]
+    async fn a_class_starts_with_bots_stopped_and_the_master_resyncs_tables() {
+        let s = session(SessionKind::TeacherSet, SeatPolicy::FirstFree, 2);
+        assert!(s.bots_paused(), "a class's bots start stopped");
+        let rooms = s.rooms_snapshot().await;
+        assert!(rooms.iter().all(|r| r.bots_stopped()));
+        // one table started on its own; the other follows the master
+        s.set_table_bots(&rooms[0], Some(true)).await;
+        assert!(!rooms[0].bots_stopped());
+        assert!(rooms[1].bots_stopped());
+        let lobby: Value = serde_json::from_str(&s.lobby_json().await).unwrap();
+        assert_eq!(lobby["tables"][0]["bots_stopped"], false);
+        assert_eq!(lobby["tables"][0]["bots_local"], true);
+        assert_eq!(lobby["tables"][1]["bots_local"], Value::Null);
+        // the master Start runs every table; a table stopped on its own stays stopped until the master is pressed again
+        s.set_bots_paused(false).await;
+        s.set_table_bots(&rooms[1], Some(false)).await;
+        assert!(!rooms[0].bots_stopped());
+        assert!(rooms[1].bots_stopped());
+        s.set_bots_paused(false).await;
+        assert!(rooms
+            .iter()
+            .all(|r| !r.bots_stopped() && r.bots_local().is_none()));
+        // a friends table's bots just play
+        assert!(!session(SessionKind::Adhoc, SeatPolicy::FirstFree, 1).bots_paused());
     }
 
     #[tokio::test]
