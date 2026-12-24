@@ -1027,8 +1027,29 @@ async fn handle_teacher(
 /// `PEEK_MAX_IMAGE`), `stale_peek` (an id not issued to them in the last
 /// minute, or answered too often).
 fn relay_peek_shot(session: &Session, ticket: &Ticket, token: &str, v: &Value) -> Option<String> {
-    let (Some(id), Some(image)) = (v["id"].as_str(), v["image"].as_str()) else {
-        return Some(err_msg("bad_peek", "peek_shot needs id and image"));
+    let Some(id) = v["id"].as_str() else {
+        return Some(err_msg("bad_peek", "peek_shot needs an id"));
+    };
+    let num = |k: &str| v[k].as_f64().map(Value::from).unwrap_or(Value::Null);
+    let ua: String = v["ua"].as_str().unwrap_or("").chars().take(512).collect();
+    // The student's page couldn't take the picture: tell the teacher why, not silence.
+    let Some(image) = v["image"].as_str() else {
+        let why: String = v["error"]
+            .as_str()
+            .unwrap_or("no picture")
+            .chars()
+            .take(300)
+            .collect();
+        tracing::info!(event = "peek_failed", session = %session.id, sub = %ticket.sub, error = %why, ua = %ua, "");
+        if !session.accept_peek_shot(id, &ticket.sub) {
+            return Some(err_msg("stale_peek", "no such peek, or it's too old"));
+        }
+        session.to_console(
+            json!({ "t": "peek_shot", "sub": ticket.sub, "name": ticket.name, "token": token, "id": id,
+                    "image": Value::Null, "error": why, "w": num("w"), "h": num("h"), "dpr": num("dpr"), "ua": ua })
+            .to_string(),
+        );
+        return None;
     };
     if image.len() > crate::sessions::PEEK_MAX_IMAGE {
         return Some(err_msg("too_large", "the picture is over 3 MB"));
@@ -1037,10 +1058,10 @@ fn relay_peek_shot(session: &Session, ticket: &Ticket, token: &str, v: &Value) -
         return Some(err_msg("bad_peek", "image must be an image data URL"));
     }
     if !session.accept_peek_shot(id, &ticket.sub) {
+        tracing::info!(event = "peek_stale", session = %session.id, sub = %ticket.sub, "");
         return Some(err_msg("stale_peek", "no such peek, or it's too old"));
     }
-    let num = |k: &str| v[k].as_f64().map(Value::from).unwrap_or(Value::Null);
-    let ua: String = v["ua"].as_str().unwrap_or("").chars().take(512).collect();
+    tracing::info!(event = "peek_shot", session = %session.id, sub = %ticket.sub, bytes = image.len(), ua = %ua, "");
     session.to_console(
         json!({
             "t": "peek_shot",
@@ -1711,7 +1732,9 @@ async fn handle_teacher_msg(
             let Some(sub) = sub else {
                 return Some(err_msg("bad_peek", "peek needs a student's token or sub"));
             };
-            match session.request_peek(&sub).await {
+            let asked = session.request_peek(&sub).await;
+            tracing::info!(event = "peek_asked", session = %session.id, sub = %sub, ok = asked.is_ok(), "");
+            match asked {
                 Ok(id) => Some(
                     json!({
                         "t": "peek_sent",
