@@ -656,7 +656,8 @@ fn welcome_msg(
         // Shared roster (also on every snapshot + roster_update).
         "roster": roster,
         "bot_mode": bot_mode,
-        "bots_paused": session.bots_paused(),
+        // this table's own: its switch, else the class's master
+        "bots_paused": room.bots_stopped(),
         // Deal-set status so the client renders the board or a "waiting for
         // the teacher to load a deal" overlay (roadmap §Phase 3.1).
         "loaded": total > &0,
@@ -1548,6 +1549,7 @@ async fn handle_teacher_msg(
                     "set_board_mode.mode missing or invalid",
                 ));
             };
+            let t0 = std::time::Instant::now();
             session.set_board_mode(mode).await;
             // Optional: play the file's opening lead (absent → unchanged).
             if let Some(on) = v["lead"].as_bool() {
@@ -1556,6 +1558,8 @@ async fn handle_teacher_msg(
             for room in session.rooms_snapshot().await {
                 room.broadcast_resync();
             }
+            // a teacher waited 8 s for this to show (2026-12-23): say how long it took
+            tracing::info!(event = "board_mode_set", session = %session.id, mode = mode.as_str(), ms = t0.elapsed().as_millis() as u64, "");
             None
         }
         // Where each board's hot seat (the lesson's hand) goes: see hot_seat.rs.
